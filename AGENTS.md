@@ -4,6 +4,26 @@ Do this on the Mac where the owner's T3 Code runs. Do not change T3 Code setting
 
 This tool is for macOS. It is not tested or supported on Windows or other systems.
 
+## T3 Code setup
+
+No T3 settings need changing. The watcher runs on the same Mac as T3 Code, so T3 Connect, network access, and T3's own phone notifications are not required.
+
+T3 Code needs at least one [provider](https://github.com/pingdotgg/t3code/blob/main/docs/user/install.md#providers) installed and signed in.
+
+If `check` cannot find `t3`, install the command with the [documented macOS install](https://github.com/pingdotgg/t3code/blob/main/docs/user/install.md#command-line):
+
+```sh
+curl -fsSL https://t3.codes/install.sh | sh
+```
+
+The desktop app can also add `t3` on first launch. Intel Macs have no standalone `t3` binary, so this tool may not work there.
+
+T3's server must stay running. [Closing the desktop app's last window stops its local server](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md). Keep the app open, or run T3 as a [background service](https://github.com/pingdotgg/t3code/blob/main/docs/user/background-service.md).
+
+A thread asks for approval only when its [permission mode](https://github.com/pingdotgg/t3code/blob/main/docs/user/permission-modes.md) asks and the provider supports that.
+
+The notification only wakes Grok Bot. For Grok Bot to read or reply to threads, connect T3 Code to it separately, as in [Outside agents](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md). That connection is not required for this tool.
+
 ## 1. Ask which app is the source
 
 Ask the owner which app should wake Grok Bot.
@@ -25,7 +45,7 @@ python3 -B t3/setup.py check
 
 This checks for Python 3.9 or newer with sqlite3, the T3 Code `t3` command, the running T3 server, and T3's local database. It changes nothing.
 
-- If `t3` is missing, tell the owner to open T3 Code and install its command-line tool, or pass `--t3 /path/to/t3`.
+- If `t3` is missing, use the install command in T3 Code setup, or pass `--t3 /path/to/t3`.
 - If T3's data is not in `~/.t3`, pass `--t3-home /path/to/.t3`.
 - Ask before installing missing software.
 

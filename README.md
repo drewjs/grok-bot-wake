@@ -16,7 +16,7 @@ To set it up, paste this to your agent:
 
 - macOS
 - Python 3.9 or newer, with sqlite3
-- T3 Code running, with the `t3` command installed
+- T3 Code running, with at least one provider signed in and the `t3` command installed. See [T3 Code setup](AGENTS.md#t3-code-setup).
 - Your own Grok Bot
 
 ## What it sends
