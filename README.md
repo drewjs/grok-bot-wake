@@ -1,78 +1,146 @@
 # grok-bot-wake
 
-Wake the right Grok Bot when T3 Code needs attention.
+Wakes the right Grok Bot when a T3 Code thread on your Mac finishes, fails, or needs an answer.
 
-A watcher on your Mac notices when a T3 Code thread finishes, fails, or needs input. It sends a short notification to a webhook routine in the Grok Bot that owns that repo. One bot can own everything, or each bot can own its own repos. Any T3 Code provider works, because the watcher reads T3 thread status.
+For example, a T3 Code thread in your `acme/website` project stops to ask a question. The Grok Bot that owns `acme/website` is woken and tells you something like:
 
-This tool is for macOS. It is not tested or supported on Windows or other systems.
+> "Fix the signup form" in acme/website needs your input on studio-mac.
 
-Claude, on desktop or in the cloud, may be added later.
+Your other bots are not woken.
 
-To set it up, paste this to your agent:
+macOS only. It is not tested on other systems.
 
-> Read https://github.com/drewjs/grok-bot-wake and set this up for me
+## Quick start
 
-## Requirements
+Paste this to a coding agent that can run commands on the Mac where T3 Code runs:
 
-- macOS
-- Python 3.9 or newer, with sqlite3
-- T3 Code running, with at least one provider signed in and the `t3` command installed
-- Git, to match events to repos
-- One or more Grok Bots of your own
+> Read AGENTS.md in https://github.com/drewjs/grok-bot-wake and set it up for me.
 
-## Before you test
+The agent does the installing. It will ask you to do these parts yourself:
 
-Confirm this list with the owner before the wake-up test. No T3 settings are needed for the wake-up itself. The MCP connection uses T3 Connect.
+1. Say which repos each Grok Bot owns.
+2. Paste a message into each Grok Bot, so the bot creates its webhook routine.
+3. Copy each routine's webhook URL and give it to the agent.
+4. Run one command in Terminal for each bot, and paste that bot's key into a hidden prompt. Never paste a key into a chat.
 
-1. T3 Code is installed and running on this Mac, with at least one [provider](https://github.com/pingdotgg/t3code/blob/main/docs/user/install.md#providers) installed and signed in.
-2. The Mac is on and awake, online, and T3 stays open, or its [background service](https://github.com/pingdotgg/t3code/blob/main/docs/user/background-service.md) is running. [Closing the desktop app's last window stops its local server](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md).
-3. The `t3` command works. If it does not, install it with the [documented macOS install](https://github.com/pingdotgg/t3code/blob/main/docs/user/install.md#command-line): `curl -fsSL https://t3.codes/install.sh | sh`. The desktop app can also add `t3` on first launch. Intel Macs have no standalone `t3` binary, so this may not work there.
-4. The owner has a Grok Bot account and a bot with the webhook routine this repo describes. The Grok Bot app does not have to be on the same Mac. The watcher sends a webhook to Grok Bot online. Only T3 and the watcher must share the machine.
-5. T3 Code is connected to Grok Bot over MCP, so the bot can read and reply to threads after it wakes. The wake-up ping works without this connection. In T3, open the command palette with Cmd+K and run **Use T3 Code in another app (MCP)**. The same flow is under **Settings → Sharing & access**. If T3 asks, sign in to T3 Connect and turn it on. Choose **Grok Bot**. Choose the access level, unless the sign-in page asks for it later. Send the message T3 prepares to a Grok Bot. Approve the sign-in. **Read only** is enough to read threads. Replying needs **Supervised** or higher. Sign-ins last 30 days. See [Outside agents](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md).
-6. Then run the wake-up test, and afterwards a real T3 thread. A thread asks for approval only when its [permission mode](https://github.com/pingdotgg/t3code/blob/main/docs/user/permission-modes.md) asks and the provider supports that.
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph t3["T3 Code on your Mac"]
+        website["acme/website"]
+        api["acme/api"]
+        other["Unmatched project"]
+    end
+    website --> watcher["grok-bot-wake watcher"]
+    api --> watcher
+    other --> watcher
+    watcher -->|"acme/website"| websitebot["Website bot"]
+    watcher -->|"acme/api"| apibot["API bot"]
+    watcher -.->|"no match"| nobody["Nobody: skipped and logged"]
+```
+
+A small background watcher checks the status of your T3 Code threads. When a thread ends or needs input, the watcher finds the repo of its T3 project. It then sends a short notification to the webhook of the one bot that owns that repo. It works from T3's own thread status, so it is not tied to one coding provider.
+
+Claude, on desktop or in the cloud, is not available as a direct source yet. Claude threads inside T3 Code work.
 
 ## Several bots
 
-Each bot has a name, its own webhook URL and key, and a list of repos it owns. An event goes to exactly one bot:
+One bot can own everything, or each bot can own its own repos:
 
-1. The bot that owns the repo of the thread's T3 project.
-2. If the project has no git remote, the bot that lists that exact T3 project name.
-3. Otherwise the fallback bot, if you chose one. Fallback is off for new setups.
-4. Otherwise nobody. The event is skipped and the log says so. This includes scratch threads.
+| T3 project's repo | Bot that is woken |
+| --- | --- |
+| `acme/website` | `website` |
+| `acme/api`, `acme/billing` | `api` |
+| Anything else | Nobody, unless you choose a fallback bot |
 
-```sh
-python3 ~/.t3-wake/setup.py add-bot website --webhook "https://example.com/website-hook" --repo acme/website
-python3 ~/.t3-wake/setup.py set-key website
-python3 ~/.t3-wake/setup.py routes
-python3 ~/.t3-wake/setup.py test website
+An event goes to at most one bot. The first rule that fits wins:
+
+1. The bot that owns the project's repo.
+2. If the project has no git remote, the bot that lists its exact T3 project name.
+3. The fallback bot, if you chose one. New setups have none. It also gets scratch threads.
+4. Nobody. The event is skipped and logged.
+
+To add another bot later, paste this to your agent:
+
+> Read AGENTS.md in https://github.com/drewjs/grok-bot-wake and add another Grok Bot to my setup. It owns acme/api.
+
+See [how repos are matched](AGENTS.md#how-repos-are-matched) for forks, worktrees, and folders with several repos.
+
+## Requirements
+
+- macOS, with Git and Python 3.9 or newer
+- [T3 Code](https://github.com/pingdotgg/t3code) running on the same Mac, with a provider signed in and the `t3` command installed
+- One or more Grok Bots of your own that can have a webhook routine. The Grok Bot app does not need to be on the same Mac.
+
+## Privacy and security
+
+This is everything a notification contains:
+
+```json
+{
+  "threadId": "example-thread-id",
+  "title": "Fix the signup form",
+  "status": "needs_input",
+  "eventTime": "2026-01-01T12:00:00.000Z",
+  "machine": "studio-mac",
+  "project": "Website",
+  "repo": "acme/website"
+}
 ```
 
-`routes` is a dry run. It lists each current T3 project and the bot it would wake, and sends nothing. Setup rejects a repo or project name that two bots claim. See [AGENTS.md](AGENTS.md#add-another-bot) for the full steps and the other commands.
-
-How repos are matched:
-
-- T3 does not store a project's repo. The watcher reads the git remote of the project's folder when an event happens, preferring `upstream`, then `origin`, then the first other remote by name. T3 uses the same order, except that it also honors `gh repo set-default`.
-- SSH and HTTPS remotes, a trailing `.git`, and letter case are treated as equal. The host is ignored, so `acme/website` on two different hosts counts as the same repo.
-- A thread in a worktree belongs to its T3 project, so it follows that project's repo.
-- A T3 project that is a plain folder holding several repos has no remote of its own. Match it by project name.
-- If git cannot read a project's remote, the event is held and tried again, and the log says why. It is not sent to a guessed bot.
-
-## What it sends
-
-Each notification contains the thread ID, thread title, status, event time, machine name, T3 project name, and repo as lower-case `owner/name` (`null` if there is none). It does not send messages, prompts, code, file contents, or other thread content. Thread titles can still show what you are working on.
-
-Each notification goes only to the webhook URL of its one bot, authenticated with that bot's own key. Keys are stored in `~/.t3-wake`, one file per bot (`secret-website`, or `secret` for the bot named `default`), readable only by you.
+- Messages, prompts, code, and file contents are never sent. Titles and names can still show what you are working on.
+- The machine name is your Mac's hostname unless you choose another. Choose one if the hostname contains your name.
+- Each bot has its own webhook URL and key. A key is only sent to its own bot's URL.
+- Keys are typed into a hidden prompt and stored in `~/.t3-wake`, one file per bot, readable only by your user account. They are never printed or logged.
+- T3's local database is opened read-only, to read project IDs, names, and folders.
 
 ## Limits
 
-- The Mac must be awake and T3 Code must be running. The watcher checks for changes every two seconds.
-- T3 Code has no command to list projects, so the watcher reads only project IDs, titles, and folders from T3's local database, opened read-only. If a T3 update changes this database, the watcher logs that the format is not what it expects and sends nothing.
-- Needs-input notifications have not been confirmed with a real provider.
-- Start at login writes a launchd item. Starting through launchd has not been verified.
-- Events missed while the watcher is stopped, and failed webhook deliveries, are not retried. A slow or failing webhook does not delay other bots.
+- The Mac must be awake and online, with T3 Code and the watcher running.
+- The watcher does not start again after a restart unless you turn on start at login. Start at login has not been verified yet.
+- Events that happen while the watcher is stopped are missed. Failed deliveries are not retried.
+- Needs-input is confirmed with one real provider: Claude asking a question on macOS, using the earlier single-bot version. Approval requests are not confirmed.
+- Routing to several bots is tested with local fake webhooks, but not yet with real Grok Bots.
+- A T3 Code update could change its database. The watcher then logs the problem and sends nothing until it is updated.
 
-See [Before you test](#before-you-test) and [AGENTS.md](AGENTS.md) for setup.
+## Commands
+
+Run these as `python3 ~/.t3-wake/setup.py COMMAND`:
+
+| Command | What it does |
+| --- | --- |
+| `status` | Shows whether the watcher is running, your bots, and the latest log lines |
+| `routes` | Dry run: shows which bot each T3 project would wake, and sends nothing |
+| `bots` | Lists bots, repos, webhook URLs, and whether a key is saved |
+| `add-bot NAME --webhook URL --repo OWNER/NAME` | Adds a bot |
+| `update-bot NAME` | Changes a bot, with `--repo`, `--remove-repo`, `--project`, `--remove-project`, or `--webhook` |
+| `remove-bot NAME` | Removes a bot and its key |
+| `set-key NAME` | Saves or replaces a bot's key |
+| `test NAME` | Sends a test notification to one bot |
+| `set-fallback NAME`, `clear-fallback` | Chooses or clears the bot for unmatched events |
+| `start`, `stop` | Starts or stops the watcher |
+
+[AGENTS.md](AGENTS.md) has the full steps, including [a second Mac](AGENTS.md#set-up-another-mac), [upgrades](AGENTS.md#upgrade), and [troubleshooting](AGENTS.md#troubleshooting).
+
+## Uninstall
+
+```sh
+python3 ~/.t3-wake/setup.py uninstall
+```
+
+This stops the watcher, removes its files, and asks whether to delete the saved keys. The routines in your Grok Bots stay until you delete them there.
 
 ## Development
 
-Run `test_routes.py`, `test_setup.py`, and `test_bots.py` in `t3/tests`, each with `python3 -B`. They can run at the same time. The tests use a fake T3 installation and local webhooks.
+The code is standard-library Python: [`t3/watch.py`](t3/watch.py) is the watcher and [`t3/setup.py`](t3/setup.py) installs and manages it. The tests use temporary folders, a fake T3 installation, and local webhooks:
+
+```sh
+python3 -B t3/tests/test_routes.py
+python3 -B t3/tests/test_setup.py
+python3 -B t3/tests/test_bots.py
+```
+
+## License
+
+[MIT](LICENSE)
