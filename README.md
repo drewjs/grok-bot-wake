@@ -107,14 +107,19 @@ Your agent can run all of these for you.
 
 | Command | What it does |
 | --- | --- |
-| `grok-bot-wake status` | Shows whether the watcher is running, your bots, and the latest log lines |
+| `grok-bot-wake status` | Shows the version, whether the watcher is running, your bots, and the latest log lines |
 | `grok-bot-wake routes` | Dry run: shows which bot each T3 project would wake, and sends nothing |
 | `grok-bot-wake test NAME` | Sends a test notification to one bot |
 | `grok-bot-wake set-key NAME` | Saves or replaces a bot's key |
 | `grok-bot-wake start`, `stop` | Starts or stops the watcher |
 | `grok-bot-wake autostart on`, `off` | Turns start at login on or off |
+| `grok-bot-wake --version` | Shows the installed version |
 
 If the command is not found, see [step 4 of the setup](AGENTS.md#4-install-with-the-first-bot). For changing bots, a second Mac, upgrades, and troubleshooting, see [AGENTS.md](AGENTS.md#choose-a-task).
+
+## Versions
+
+Each release has a git tag, such as `v0.0.1`, and an entry in [CHANGELOG.md](CHANGELOG.md). Nothing updates by itself. To check for a newer one, ask your agent to follow [Upgrade](AGENTS.md#upgrade).
 
 ## Uninstall
 
@@ -126,7 +131,7 @@ This stops the watcher, removes its files, and asks whether to delete the saved 
 
 ## Development
 
-The code is standard-library Python: [`t3/watch.py`](t3/watch.py) is the watcher and [`t3/setup.py`](t3/setup.py) installs and manages it. The tests use temporary folders, a fake T3 installation, and local webhooks. They can run at the same time:
+The code is standard-library Python: [`t3/watch.py`](t3/watch.py) is the watcher and [`t3/setup.py`](t3/setup.py) installs and manages it. The tests use temporary folders, a fake T3 installation, and local webhooks. They can run at the same time. The version is `VERSION` in `t3/watch.py`:
 
 ```sh
 python3 -B t3/tests/test_routes.py

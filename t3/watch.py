@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+VERSION = "0.0.1"  # the only place to change it; CHANGELOG.md and the git tag follow it
 HERE = Path(__file__).resolve().parent
 ENDED = {"completed", "failed", "interrupted", "cancelled", "rolled_back"}
 ACTIVE = {"preparing", "queued", "starting", "running", "waiting"}
@@ -309,7 +310,9 @@ class Watcher:
         except urllib.error.HTTPError as e:
             code = e.code
         except Exception as e:
-            return "error %s after %.2fs" % (type(e).__name__, time.monotonic() - t0)
+            reason = getattr(e, "reason", None)  # what a URLError is really about, such as a certificate
+            kind = type(reason if isinstance(reason, Exception) else e).__name__
+            return "error %s after %.2fs" % (kind, time.monotonic() - t0)
         return "HTTP %s in %.2fs" % (code, time.monotonic() - t0)
 
     def run(self, lock_dir):

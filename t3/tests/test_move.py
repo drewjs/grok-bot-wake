@@ -85,6 +85,7 @@ try:
     assert not old.exists() and os.readlink(str(link)) == str(new / "setup.py")
     assert "Webhook accepted" in run(link, "test", "api") and requests[-1][1] == KEYS["/api"]
     assert "Bot api" in run(link, "status")
+    assert run(link, "--version").startswith("grok-bot-wake ")
     pid = running(new)
     run(SETUP, "install")
     assert not old.exists() and len(running(new)) == 1 and running(new) != pid

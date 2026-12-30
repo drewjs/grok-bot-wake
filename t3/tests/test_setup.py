@@ -1,17 +1,29 @@
 #!/usr/bin/env python3
 """Integration tests for installing and managing the watcher."""
-import json, sys, time
+import json, re, ssl, sys, time
 
 sys.dont_write_bytecode = True
 from harness import *
 
 try:
+    version = re.search(r'^VERSION = "([^"]+)"', SETUP.with_name("watch.py").read_text(), re.M).group(1)
+    changelog = (SETUP.parents[1] / "CHANGELOG.md").read_text()
+    assert re.search(r"^## (\S+)", changelog, re.M).group(1) == version
+    for flags in ([], ["status"]):
+        out = subprocess.check_output([sys.executable, "-B", str(SETUP), *flags, "--version"], env=env, universal_newlines=True)
+        assert out == "grok-bot-wake %s\n" % version, out
+    print("PASS one version, also in the changelog")
+
     hidden = fake.with_name("t3.hidden")
     fake.rename(hidden)
     out = cli("install", "--webhook", url, expected=1)
     assert "was not found" in out, out
     hidden.rename(fake)
     assert "webhook URL" in cli("install", expected=1)
+    for bad in ("http://example.com/hook", "https://example.com/a b", "https://example.com:port/hook", "https://[bad/hook",
+                "https://example.com/hook\n", "https://user:pass@example.com/hook"):
+        out = cli("install", "--webhook", bad, expected=1)
+        assert "Webhook URL" in out and "Traceback" not in out, out
     (userdata / "server-runtime.json").write_text(json.dumps({"origin": "http://127.0.0.1:1"}))
     assert "not reachable" in cli("install", "--webhook", url, expected=1)
     (userdata / "server-runtime.json").write_text(json.dumps({"origin": url}))
@@ -32,6 +44,11 @@ try:
     if login:
         assert "not supported yet on Linux" in out
     assert "No webhook key saved" in cli("test", expected=1)
+    assert "Version: %s\n" % version in cli("status")
+    out = subprocess.check_output([sys.executable, "-B", str(dest / "setup.py"), "--version"], env=env, universal_newlines=True)
+    assert out == "grok-bot-wake %s\n" % version
+    exposed = [p.name for p in dest.iterdir() if p.stat().st_mode & 0o077]
+    assert not exposed and not dest.stat().st_mode & 0o077, "Other users can read %s" % exposed
     print("PASS non-interactive install without a key")
 
     terminal("set-key", answers=[("Paste the webhook key", "short"), ("Paste the webhook key", GOOD)])
@@ -137,6 +154,51 @@ try:
     assert not dest.exists()
     assert not any(path == "/website" for path, _, _ in requests[count:])
     print("PASS kept keys were reused only for the same webhook")
+
+    # A kept key whose bot was not added again is still found by a later uninstall.
+    cli("install", "--webhook", url + "/hook")
+    cli("add-bot", "api", "--webhook", url + "/api")
+    terminal("set-key", "api", answers=[("Paste the webhook key", KEYS["/api"])])
+    cli("uninstall", "--keep-key")
+    cli("install", "--webhook", url + "/hook")
+    assert "secret-api" in cli("uninstall", "--keep-key")
+    assert sorted(p.name for p in dest.iterdir()) == ["secret-api", "secret-api.url"]
+    cli("install", "--webhook", url + "/hook")
+    cli("uninstall", "--delete-key")
+    assert not dest.exists()
+    print("PASS uninstall also deleted keys of bots that were not added again")
+
+    # A virtual environment can disappear, so the watcher must not depend on the one that ran setup.
+    venv = tmp / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    subprocess.run([str(venv / "bin" / "python"), "-B", str(SETUP), "install", "--dir", str(dest), "--non-interactive",
+                    "--webhook", url + "/hook"], env=env, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    assert str(venv) not in config()["python"] + config()["path"], config()
+    shutil.rmtree(str(venv))
+    cli("stop")
+    cli("start")
+    assert len(watchers()) == 1
+    cli("uninstall", "--delete-key")
+    print("PASS the watcher did not depend on a virtual environment")
+
+    # A certificate that cannot be verified: the key stays here, and the message says why.
+    cert = tmp / "cert.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                    "-keyout", str(cert), "-out", str(tmp / "cert.crt")], check=True, stderr=subprocess.DEVNULL)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(tmp / "cert.crt"), str(cert))
+    secure = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    secure.handle_error = lambda *args: None
+    secure.socket = context.wrap_socket(secure.socket, server_side=True)
+    threading.Thread(target=secure.serve_forever, daemon=True).start()
+    count = len(requests)
+    cli("install", "--webhook", "https://localhost:%d/hook" % secure.server_port)
+    terminal("set-key", answers=[("Paste the webhook key", GOOD)])
+    assert "could not verify the webhook's certificate" in cli("test", expected=2)
+    assert len(requests) == count
+    cli("uninstall", "--delete-key")
+    secure.shutdown()
+    print("PASS an unverified certificate was reported and got no key")
 
     terminal("install", "--webhook", url + "/hook", answers=[
         ("Machine name:", "interactive-machine"),

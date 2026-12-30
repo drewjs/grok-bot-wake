@@ -8,7 +8,7 @@ try:
 except ImportError:
     sys.exit("Error: this Python installation does not include sqlite3.")
 
-import os, re, json, subprocess, time, signal, shutil, socket
+import os, re, json, subprocess, time, signal, shutil, socket, ssl
 import hashlib, plistlib, getpass, argparse, shlex, warnings
 import urllib.request, urllib.error
 from pathlib import Path
@@ -31,6 +31,7 @@ MAC = sys.platform == "darwin"
 parser = argparse.ArgumentParser(
     prog="grok-bot-wake",
     description="Install or manage grok-bot-wake for T3 Code. With no command, install or upgrade.")
+parser.add_argument("--version", action="version", version="grok-bot-wake " + watch.VERSION)
 parser.add_argument("action", nargs="?", default="install",
     choices=["install", "check", "bots", "add-bot", "update-bot", "remove-bot", "set-fallback", "clear-fallback",
              "routes", "set-key", "test", "status", "stop", "start", "autostart", "uninstall", "plist"])
@@ -233,8 +234,16 @@ def stop():
         time.sleep(0.1)
     fail("The previous watcher did not stop. Check it with: " + command("status"))
 
+def python_path():
+    """Return the Python that runs the watcher. A virtual environment can be deleted with its project, so skip it."""
+    if sys.prefix != sys.base_prefix:
+        base = os.path.join(sys.base_prefix, "bin", "python%d.%d" % sys.version_info[:2])
+        if os.access(base, os.X_OK):
+            return base
+    return os.path.abspath(sys.executable)
+
 def launcher_path(t3):
-    dirs = [str(Path(t3).parent), str(Path(t3).resolve().parent), str(Path(sys.executable).parent)]
+    dirs = [str(Path(t3).parent), str(Path(t3).resolve().parent), str(Path(python_path()).parent)]
     node = shutil.which("node")
     if node:
         dirs += [str(Path(node).parent), str(Path(node).resolve().parent)]
@@ -405,7 +414,11 @@ def test_webhook(config, name):
             code = r.status
     except urllib.error.HTTPError as e:
         code = e.code
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError) as e:
+        if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+            print("This Python could not verify the webhook's certificate, so the key was not sent: %s. If this Python is "
+                  "from python.org, run Install Certificates.command from its folder in Applications." % sys.executable)
+            return False
         print("Webhook unreachable. Check your internet connection. The watcher is still installed.")
         return False
     if 200 <= code < 300:
@@ -479,6 +492,12 @@ def routes_of(config):
 
 def is_key(path):
     return path.name.startswith("secret")
+
+def leftover_keys(known):
+    """Key files here that no bot uses, such as one kept by an earlier uninstall for a bot that was not added again."""
+    known = [p.resolve() for p in known]
+    return sorted(p for p in DIR.iterdir() if re.fullmatch(r"secret(-[a-z0-9-]+)?(\.tmp)?", p.name)
+                  and p.is_file() and p.resolve() not in known)
 
 def url_note(bot):
     """The file that says which webhook URL a kept key belongs to, as a hash, and its contents."""
@@ -682,7 +701,13 @@ def show_routes():
         print("Note: %s matches no T3 project on this Mac. Names only match projects with no git remote." % claim)
 
 def validate_webhook(value):
-    parsed = urlparse(value)
+    try:
+        parsed = urlparse(value)
+        parsed.port  # raises if it is not a number
+    except ValueError:
+        parsed = None
+    if parsed is None or re.search(r"[^!-~]", value):
+        fail("Webhook URL is not valid. Copy it again from the routine panel, without spaces.")
     local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
     if not parsed.hostname or (parsed.scheme != "https" and not (parsed.scheme == "http" and local)):
         fail("Webhook URL must be an HTTPS URL (HTTP is allowed only for local testing).")
@@ -815,7 +840,7 @@ def install():
     config.setdefault("logFile", str(DIR / "watch.log"))
     config.setdefault("pollSeconds", 2)
     config.setdefault("commandTimeoutSeconds", 15)
-    config["python"] = os.path.abspath(sys.executable)
+    config["python"] = python_path()
     config["path"] = path
 
     default_machine = old.get("machine") or socket.gethostname()
@@ -880,10 +905,17 @@ def install():
         sys.exit(2)
     print("Check the watcher anytime with: " + command("status"))
 
+def installed_version():
+    """The version in the installation folder, which can differ from this copy."""
+    found = re.search(r'^VERSION = "([^"]+)"', WATCH.read_text(), re.M)
+    return found.group(1) if found else "older than 0.0.1"
+
 def status():
     pids = processes()
     if not DIR.exists() or not WATCH.exists():
         print("Watcher is not installed in %s." % DIR)
+    else:
+        print("Version: " + installed_version())
     if pids:
         print("Watcher is running: %s" % ", ".join("pid %d" % p for p in pids))
     else:
@@ -929,6 +961,7 @@ def uninstall():
     config = migrate(load(CONFIG, {}))
     bots = list(config["bots"].values()) if config else [new_bot("default")]
     secrets = [p for p in (expand(bot["secretFile"]) for bot in bots) if p.exists()]
+    secrets += leftover_keys(secrets)
     delete_keys = False
     if secrets:
         if args.delete_key:
@@ -943,6 +976,9 @@ def uninstall():
     if delete_keys:
         for secret in secrets:
             secret.unlink()
+            note = secret.with_name(secret.name + ".url")
+            if note.parent == DIR and note.exists():
+                note.unlink()
     for bot in bots:
         note, digest = url_note(bot)
         if expand(bot["secretFile"]) in secrets and not delete_keys and note.parent == DIR:
