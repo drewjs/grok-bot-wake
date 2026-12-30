@@ -54,7 +54,7 @@ try:
     assert "clear-fallback" in out and "Webhook accepted" in out, out
     assert config()["fallback"] == "default" and "webhookUrl" not in config() and "secretFile" not in config()
     assert (dest / "secret").read_text().strip() == GOOD
-    wait_for(lambda: log().count("baseline project=other") == 2)
+    watching("other")
     finish("upgraded", "other")
     wait_for(lambda: received("upgraded") == ["/hook"])
     print("PASS old single-webhook config upgraded to a fallback bot without its key")
@@ -81,6 +81,28 @@ try:
     assert "Other [acme/other] -> default (fallback)" in out, out
     assert len(requests) == count
     print("PASS bot commands, duplicate claims and dry run")
+
+    # Labels are optional, only used in messages, and may be added to a bot from before they existed.
+    assert not any("label" in bot for bot in config()["bots"].values())
+    out = terminal("set-key", "api", answers=[("Keep the existing webhook key for api?", "n"), ("Paste the webhook key", KEYS["/api"])])
+    assert "only this tool's short name" in out, out
+    out = cli("add-bot", "labeled", "--label", " Labeled Bot ", "--webhook", url + "/hook", "--repo", "acme/labeled")
+    assert config()["bots"]["labeled"]["label"] == "Labeled Bot"
+    cli("remove-bot", "labeled")
+    cli("update-bot", "api", "--label", "The API Bot")
+    out = terminal("set-key", "api", answers=[('for api "The API Bot"?', "n"), ("Paste the webhook key", KEYS["/api"])])
+    assert 'the t3-wake routine of your Grok Bot "The API Bot" (api here).' in out and "short name" not in out, out
+    assert 'Testing bot api "The API Bot".' in cli("test", "api") and "label" not in json.dumps(requests[-1][2]).lower()
+    assert 'Website [acme/api] -> api "The API Bot" (repo)' in cli("routes")
+    for action in ("status", "bots"):
+        assert 'Bot api "The API Bot"\n' in cli(action) and "Bot default (fallback)\n" in cli(action)
+    cli("update-bot", "api", "--label", "two\nlines", expected=1)
+    cli("test", "api", "--label", "API", expected=2)
+    assert "already installed" in cli("install", "--label", "API", expected=1)
+    assert config()["bots"]["api"].pop("label") == "The API Bot"
+    cli("update-bot", "api", "--label", "")
+    assert config() == before and watchers() == pid
+    print("PASS labels name the bot as Grok Bot shows it")
 
     wait_for(lambda: "bots loaded: default, website, api; fallback: default" in log())
     for name in ("website", "api", "notes", "other"):

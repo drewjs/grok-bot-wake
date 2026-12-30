@@ -22,7 +22,9 @@ try:
     print("PASS failed preflight checks changed nothing")
 
     login = ["--autostart"] if sys.platform.startswith("linux") else []
-    out = cli("install", "--webhook", url + "/hook", "--machine", "test-machine", "--project", "Project", *login)
+    out = cli("install", "--webhook", url + "/hook", "--machine", "test-machine", "--project", "Project",
+              "--label", "My Bot", *login)
+    assert config()["bots"]["default"]["label"] == "My Bot" and 'default "My Bot"' in out
     assert "set-key" in out and len(watchers()) == 1
     assert not (dest / "secret").exists() and not events
     assert config()["machine"] == "test-machine"
@@ -59,12 +61,12 @@ try:
     assert (dest / "secret").read_text().strip() == GOOD
     assert (dest / "watch.log").read_text().count("watcher started") == 2
     assert len(watchers()) == 1 and watchers()[0] != old_pid
-    terminal("set-key", answers=[("Keep the existing webhook key?", "")])
+    terminal("set-key", answers=[("Keep the existing webhook key for default \"My Bot\"?", "")])
     print("PASS rerun preserved config, key and log with one watcher")
 
-    terminal("set-key", answers=[("Keep the existing webhook key?", "n"), ("Paste the webhook key", BAD)])
+    terminal("set-key", answers=[("Keep the existing webhook key for default \"My Bot\"?", "n"), ("Paste the webhook key", BAD)])
     assert "Wrong key" in cli("test", expected=2)
-    terminal("set-key", answers=[("Keep the existing webhook key?", "n"), ("Paste the webhook key", GOOD)])
+    terminal("set-key", answers=[("Keep the existing webhook key for default \"My Bot\"?", "n"), ("Paste the webhook key", GOOD)])
     out = cli("install", "--webhook", url + "/website")
     assert "Deleted the webhook key" in out and not (dest / "secret").exists()
     assert not any(path == "/website" for path, _, _ in requests)

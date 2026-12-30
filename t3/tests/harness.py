@@ -1,5 +1,5 @@
 """Shared setup for the integration tests: a fake T3 command, database and webhook."""
-import json, os, pty, select, shutil, sqlite3, subprocess, sys, tempfile, threading, time
+import json, os, plistlib, pty, select, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -134,6 +134,20 @@ def watchers():
             result.append(int(parts[0]))
     return result
 
+DOMAIN = "gui/%d" % os.getuid()
+labels = set()
+
+def launchctl(*args):
+    try:
+        return subprocess.run(["launchctl", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except FileNotFoundError:
+        return False
+
+def loaded():
+    """Return the labels from this test's temporary folder that launchd knows."""
+    labels.update(plistlib.loads(p.read_bytes())["Label"] for p in tmp.rglob("*.plist"))
+    return [label for label in labels if launchctl("print", DOMAIN + "/" + label)]
+
 def wait_for(fn):
     end = time.time() + 8
     while time.time() < end:
@@ -142,10 +156,16 @@ def wait_for(fn):
         time.sleep(.1)
     raise AssertionError("Condition timed out")
 
+def watching(project):
+    """Wait until the current watcher, not an earlier one, has seen a project."""
+    wait_for(lambda: "baseline project=" + project in (dest / "watch.log").read_text().rsplit("watcher started", 1)[1])
+
 def config():
     return json.loads((dest / "config.json").read_text())
 
 def cleanup():
+    for label in loaded():
+        launchctl("bootout", DOMAIN + "/" + label)
     for pid in watchers():
         try:
             os.kill(pid, 15)

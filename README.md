@@ -18,7 +18,7 @@ Paste this to a coding agent that can run commands on the Mac where T3 Code runs
 
 The agent asks a few questions, such as which bot owns which repo, and does the rest. You only do these three things:
 
-1. Paste a message from the agent into each Grok Bot, so the bot creates its webhook routine.
+1. Paste a message from the agent into each Grok Bot, so the bot creates its `t3-wake` webhook routine.
 2. Copy each routine's webhook URL and give it to the agent.
 3. Type each bot's key into a hidden prompt in Terminal. Never paste a key into a chat.
 
@@ -95,9 +95,10 @@ This is everything a notification contains:
 ## Limits
 
 - The Mac must be awake and online, with T3 Code and the watcher running. Events that happen while the watcher is stopped are missed, and failed deliveries are not retried.
-- Start at login is off unless you turn it on. It is tested with macOS's launchd, but not yet through a real log-out or restart.
+- Start at login is off unless you turn it on. Both settings are tested with macOS's launchd, but not yet through a real log-out or restart.
+- launchd runs the watcher, so macOS may ask before it can read projects in Desktop, Documents, or Downloads. This is not tested yet.
 - Needs-input is confirmed with one real provider: Claude asking a question on macOS, using the earlier single-bot version. Approval requests are not confirmed.
-- Routing to several bots is tested with local fake webhooks, but not yet with real Grok Bots.
+- Routing to several bots is tested with three real Grok Bots on one Mac. A finished Claude thread in each of three repos woke only its own bot, within about 2 seconds. Other providers and several Macs are not tested this way yet.
 - A T3 Code update could change its database. The watcher then logs the problem and sends nothing until it is updated.
 
 ## Commands
@@ -135,7 +136,7 @@ python3 -B t3/tests/test_move.py
 python3 -B t3/tests/test_autostart.py
 ```
 
-`test_autostart.py` briefly adds login items with temporary names to launchd, and removes them.
+On macOS, all but `test_routes.py` briefly add jobs with temporary names to launchd, and remove them.
 
 ## License
 
