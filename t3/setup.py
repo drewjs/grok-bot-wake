@@ -39,6 +39,7 @@ default_install = str(SOURCE) if (SOURCE / "installed.json").exists() else "~/.g
 parser.add_argument("--dir", default=default_install, help="installation folder (default: ~/.grok-bot-wake)")
 parser.add_argument("--t3", help="path to the T3 Code command")
 parser.add_argument("--t3-home", help="T3 Code data folder (default: ~/.t3)")
+parser.add_argument("--label", help="the bot's name as the Grok Bot app shows it, used only in messages from this tool")
 parser.add_argument("--webhook", help="URL of the bot's own webhook-triggered Grok Bot routine")
 parser.add_argument("--repo", action="append", default=[], help="repo this bot owns, as owner/name (repeatable)")
 parser.add_argument("--project", action="append", default=[],
@@ -64,6 +65,8 @@ if not args.bot and args.action in ("add-bot", "update-bot", "remove-bot", "set-
     parser.error("%s needs a bot name" % args.action)
 if (args.webhook or args.repo or args.project) and args.action not in ("install", "add-bot", "update-bot"):
     parser.error("%s does not take --webhook, --repo or --project" % args.action)
+if args.label is not None and args.action not in ("install", "add-bot", "update-bot"):
+    parser.error("%s does not take --label" % args.action)
 if (args.remove_repo or args.remove_project) and args.action != "update-bot":
     parser.error("%s does not take --remove-repo or --remove-project" % args.action)
 
@@ -150,8 +153,15 @@ def yes(question, default=False):
 def valid_key(key):
     return bool(re.fullmatch(r"[A-Za-z0-9._~+/=-]{20,512}", key))
 
-def key_prompt(name):
-    print('In Grok Bot, open the "t3-wake" routine of the bot you named "%s" here and copy its Webhook key.' % name)
+def titled(name, bot):
+    return '%s "%s"' % (name, bot["label"]) if bot.get("label") else name
+
+def key_prompt(name, bot):
+    if bot.get("label"):
+        print('Paste the Webhook key from the t3-wake routine of your Grok Bot "%s" (%s here).' % (bot["label"], name))
+    else:
+        print("Paste the Webhook key from the t3-wake routine of the Grok Bot that matches %s." % name)
+        print("%s is only this tool's short name for it. The Grok Bot app may show another name." % name)
     for attempt in range(3):
         r, w = terminal()
         with r, w:
@@ -379,7 +389,7 @@ def preflight(old):
 
 def test_webhook(config, name):
     bot = config["bots"][name]
-    print("Testing bot %s." % name)
+    print("Testing bot %s." % titled(name, bot))
     payload = {
         "status": "test",
         "title": "Install check",
@@ -505,13 +515,13 @@ def save_key(config, name):
     bot = config["bots"][name]
     secret = expand(bot["secretFile"])
     if has_key(bot):
-        if yes("Keep the existing webhook key?", True):
+        if yes("Keep the existing webhook key for %s?" % titled(name, bot), True):
             os.chmod(str(secret), 0o600)
             print("Existing key kept.")
             return
-    key = key_prompt(name)
+    key = key_prompt(name, bot)
     save(secret, key + "\n")
-    print("Webhook key for %s saved with permissions 600." % name)
+    print("Webhook key for %s saved with permissions 600." % titled(name, bot))
 
 def run_test():
     config = require_config()
@@ -542,6 +552,16 @@ def apply_routes(bot):
     except ValueError as e:
         fail("%s Nothing was changed." % e)
 
+def apply_label(bot):
+    if args.label is None:
+        return
+    label = args.label.strip()
+    if len(label) > 100 or not label.isprintable():
+        fail("A label is at most 100 characters and has no control characters. Nothing was changed.")
+    bot.pop("label", None)
+    if label:
+        bot["label"] = label
+
 def drop_key(path):
     """Delete a key whose webhook changed, so it is never sent to another URL."""
     if path and expand(path).exists():
@@ -570,6 +590,7 @@ def add_bot():
         fail("Provide the bot's own webhook URL with --webhook URL. Nothing was changed.")
     validate_webhook(args.webhook)
     bot["webhookUrl"] = args.webhook
+    apply_label(bot)
     apply_routes(bot)
     config["bots"][name] = bot
     routes_of(config)
@@ -588,8 +609,9 @@ def update_bot():
     config = config_to_change()
     name = choose_bot(config)
     bot = config["bots"][name]
-    if not (args.webhook or args.repo or args.project or args.remove_repo or args.remove_project):
-        fail("Say what to change with --webhook, --repo, --project, --remove-repo or --remove-project.")
+    if not (args.webhook or args.repo or args.project or args.remove_repo or args.remove_project or args.label is not None):
+        fail("Say what to change with --label, --webhook, --repo, --project, --remove-repo or --remove-project.")
+    apply_label(bot)
     apply_routes(bot)
     stale_key = None
     if args.webhook and args.webhook != bot["webhookUrl"]:
@@ -627,7 +649,7 @@ def clear_fallback():
 def list_bots(config=None):
     config = config or require_config()
     for name, bot in config["bots"].items():
-        print("Bot %s%s" % (name, " (fallback)" if config.get("fallback") == name else ""))
+        print("Bot %s%s" % (titled(name, bot), " (fallback)" if config.get("fallback") == name else ""))
         print("  Webhook: %s" % bot["webhookUrl"])
         print("  Webhook key: %s" % ("saved" if expand(bot["secretFile"]).is_file() else "missing"))
         print("  Repos: %s" % (", ".join(bot["repos"]) or "none"))
@@ -654,7 +676,8 @@ def show_routes():
             print("  %s -> nobody until this is fixed: %s" % (title, e))
             continue
         unused.discard(repo or title)
-        print("  %s [%s] -> %s (%s)" % (title, repo or "no git remote", name or "nobody", reason))
+        bot = titled(name, config["bots"][name]) if name else "nobody"
+        print("  %s [%s] -> %s (%s)" % (title, repo or "no git remote", bot, reason))
     for claim in sorted(unused):
         print("Note: %s matches no T3 project on this Mac. Names only match projects with no git remote." % claim)
 
@@ -761,7 +784,7 @@ def install():
     config = dict(old)
     stale_key = None
     if old:
-        if args.bot or args.repo or args.project:
+        if args.bot or args.repo or args.project or args.label is not None:
             fail("grok-bot-wake is already installed. Use add-bot or update-bot to change bots. Nothing was changed.")
         if args.webhook:
             if len(old["bots"]) != 1:
@@ -778,6 +801,7 @@ def install():
             bot["webhookUrl"] = ask("Webhook URL of your t3-wake routine in Grok Bot:")
         if not bot["webhookUrl"]:
             fail("Provide your own webhook URL with --webhook URL. Nothing was changed.")
+        apply_label(bot)
         apply_routes(bot)
         config["bots"] = {name: bot}
         config["fallback"] = None
@@ -848,7 +872,7 @@ def install():
         if has_key(bot):
             failed = not test_webhook(config, name) or failed
         else:
-            print("The owner must now save the webhook key for %s in their own terminal:" % name)
+            print("The owner must now save the webhook key for %s in their own terminal:" % titled(name, bot))
             print("  " + command("set-key " + name))
             print("Then send a test notification:")
             print("  " + command("test " + name))

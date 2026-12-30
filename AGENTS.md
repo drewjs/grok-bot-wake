@@ -65,12 +65,12 @@ If you needed `--t3` or `--t3-home` here, pass it to `install` too.
 
 Ask the owner all of this in one message:
 
-- Which Grok Bots should be woken, and which repos does each one own, as `owner/name`? A repo can belong to only one bot.
+- Which Grok Bots should be woken, by the names that the Grok Bot app shows, and which repos does each one own, as `owner/name`? A repo can belong to only one bot.
 - Should one bot also receive everything that matches no bot? The default is no. If there is only one bot, ask whether it should receive every event.
 - Which machine name should appear in notifications? The default is the Mac's hostname.
 - Should the watcher start at login? Recommend yes. Otherwise wake-ups stop after each log-out or restart of the Mac until someone starts the watcher again. Turn it on only if the owner says yes.
 
-Pick a short name for each bot, such as `website` or `api`. Use lower-case letters, digits, and hyphens.
+Pick a short name for each bot, such as `website` or `api`. Use lower-case letters, digits, and hyphens. The short name exists only in this tool, so always pass the name from the Grok Bot app too, with `--label "Website Bot"`. When you talk to the owner, use the name from the app.
 
 ### 3. Create a routine in each Grok Bot
 
@@ -103,7 +103,7 @@ Renaming a routine should keep its URL and key. If a bot renamed one, compare th
 ### 4. Install, with the first bot
 
 ```sh
-python3 -B t3/setup.py install website --non-interactive --webhook "https://example.com/website-hook" --repo acme/website --machine "studio-mac" --no-autostart
+python3 -B t3/setup.py install website --label "Website Bot" --non-interactive --webhook "https://example.com/website-hook" --repo acme/website --machine "studio-mac" --no-autostart
 ```
 
 - Repeat `--repo` for each repo the bot owns.
@@ -120,7 +120,7 @@ The rest of this file uses the short command. If the installer says it could not
 If there are more bots, run this once for each of them, with that bot's own URL and repos:
 
 ```sh
-grok-bot-wake add-bot api --webhook "https://example.com/api-hook" --repo acme/api --repo acme/billing
+grok-bot-wake add-bot api --label "API Bot" --webhook "https://example.com/api-hook" --repo acme/api --repo acme/billing
 ```
 
 If the owner chose a fallback bot, or wants their only bot to receive every event, set it now. Without this, unmatched events are skipped.
@@ -131,7 +131,7 @@ grok-bot-wake set-fallback website
 
 ### 6. The owner enters the keys
 
-Give the owner one command for each bot, and say which bot each key comes from:
+Give the owner one command for each bot, and say which bot each key comes from, by its name in the Grok Bot app:
 
 ```sh
 grok-bot-wake set-key website
@@ -152,9 +152,9 @@ This is a dry run and sends nothing. It lists every T3 project on this Mac, like
 
 ```text
 Dry run. Nothing is sent.
-  API [acme/api] -> api (repo)
+  API [acme/api] -> api "API Bot" (repo)
   No project [no git remote] -> nobody (no bot owns it and there is no fallback)
-  Website [acme/website] -> website (repo)
+  Website [acme/website] -> website "Website Bot" (repo)
 Note: acme/billing matches no T3 project on this Mac. Names only match projects with no git remote.
 ```
 
@@ -190,8 +190,8 @@ Run `grok-bot-wake status` once more, in a later turn than the install. It must 
 ```text
 grok-bot-wake is running on studio-mac.
 
-- acme/website wakes the website bot
-- acme/api and acme/billing wake the api bot
+- acme/website wakes Website Bot
+- acme/api and acme/billing wake API Bot
 - Anything else wakes nobody
 
 Start at login is on. Both bots received their test message.
@@ -233,6 +233,7 @@ Keys and routines stay as they are. Do this on each Mac that has the repo. Betwe
 ### Other changes
 
 - `update-bot` adds each `--repo` and `--project`, and takes away each `--remove-repo` and `--remove-project`. Anything you do not mention stays.
+- `update-bot api --label "API Bot"` sets the name that the Grok Bot app shows. An empty label removes it.
 - `update-bot api --webhook "https://example.com/new-hook"` changes the URL and deletes the saved key, so the old key never goes to the new URL. The owner then runs `set-key` again.
 - `remove-bot api` removes the bot and its key. Its repos then match no bot.
 - `set-fallback website` and `clear-fallback` choose who gets unmatched events.
@@ -251,8 +252,8 @@ macOS's launchd always runs the watcher and restarts it if it crashes. This sett
 
 The same Grok Bots can be woken from several Macs. Each Mac reports only the threads that run in its own T3 Code.
 
-1. On the first Mac, run `grok-bot-wake bots`. It shows each bot's name, webhook URL, and repos, and never shows a key.
-2. On the new Mac, follow [Set up this Mac](#set-up-this-mac) with those same names, URLs, and repos. Skip step 3, because the bots already have their routines.
+1. On the first Mac, run `grok-bot-wake bots`. It shows each bot's name, label, webhook URL, and repos, and never shows a key.
+2. On the new Mac, follow [Set up this Mac](#set-up-this-mac) with those same names, labels, URLs, and repos. Skip step 3, because the bots already have their routines.
 3. Use a different machine name, so the owner can tell the Macs apart.
 4. The owner enters every key again on the new Mac. They are the same keys as on the first Mac, from the same routine panels. Do not copy `~/.grok-bot-wake` between Macs.
 5. Check `routes` on the new Mac. Repos are matched by git remote, so different folders and project names are fine. Projects matched with `--project` need the same T3 name on both Macs.
@@ -283,7 +284,7 @@ The old routine keeps working. To have it report the project and repo too, paste
 
 **From before launchd always ran the watcher.** If an agent started the watcher, T3 Code could stop it when it closed that agent's session. The upgrade fixes this.
 
-After any upgrade, check `grok-bot-wake status`. If start at login is off, offer to [turn it on](#start-at-login).
+After any upgrade, check `grok-bot-wake status`. If a bot has no label, ask the owner for its name in the Grok Bot app and [set it](#other-changes). If start at login is off, offer to [turn it on](#start-at-login).
 
 ## Troubleshooting
 
