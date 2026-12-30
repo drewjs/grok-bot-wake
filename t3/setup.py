@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install and manage t3-wake. Requires Python 3.9 or newer."""
+"""Install and manage grok-bot-wake for T3 Code. Requires Python 3.9 or newer."""
 import sys
 if sys.version_info < (3, 9):
     sys.exit("Error: Python 3.9 or newer is required.")
@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 if sys.platform not in ("darwin", "linux"):
-    sys.exit("Error: t3-wake supports macOS and Linux.")
+    sys.exit("Error: this tool supports macOS.")
 
 SOURCE = Path(__file__).resolve().parent
 
@@ -24,7 +24,7 @@ MAC = sys.platform == "darwin"
 
 parser = argparse.ArgumentParser(
     prog="python3 setup.py",
-    description="Install or manage t3-wake. With no command, install or upgrade.")
+    description="Install or manage grok-bot-wake for T3 Code. With no command, install or upgrade.")
 parser.add_argument("action", nargs="?", default="install",
     choices=["install", "check", "set-key", "test", "status", "stop", "start", "uninstall", "plist"])
 default_install = str(SOURCE) if (SOURCE / "installed.json").exists() else "~/.t3-wake"
@@ -180,7 +180,8 @@ def stop():
         if not processes():
             return
         time.sleep(0.1)
-    fail("The previous watcher did not stop. Check it with: python3 ~/.t3-wake/setup.py status")
+    fail("The previous watcher did not stop. Check it with: python3 %s status --dir %s" % (
+        shlex.quote(str(DIR / "setup.py")), shlex.quote(str(DIR))))
 
 def launcher_path(t3):
     dirs = [str(Path(t3).parent), str(Path(t3).resolve().parent), str(Path(sys.executable).parent)]
@@ -367,7 +368,7 @@ def test_webhook(config):
 def require_config():
     config = load(CONFIG)
     if not config:
-        fail("t3-wake is not installed in %s." % DIR)
+        fail("grok-bot-wake is not installed in %s." % DIR)
     return config
 
 def command(action):
@@ -405,7 +406,7 @@ def validate_webhook(value):
 
 def install():
     if DIR.is_dir() and any(p.name != "secret" for p in DIR.iterdir()) and not WATCH.exists() and not MANIFEST.exists():
-        fail("%s is not empty and does not look like a t3-wake installation. Choose another folder." % DIR)
+        fail("%s is not empty and does not look like a grok-bot-wake installation. Choose another folder." % DIR)
     old = load(CONFIG, {})
     manifest = load(MANIFEST, {})
     webhook = args.webhook or old.get("webhookUrl")
@@ -500,7 +501,7 @@ def install():
         if INTERACTIVE:
             set_key()
         else:
-            print("t3-wake is installed. The owner must now save the webhook key in their own terminal:")
+            print("grok-bot-wake is installed. The owner must now save the webhook key in their own terminal:")
             print("  " + command("set-key"))
             print("Then send a test notification:")
             print("  " + command("test"))
@@ -532,7 +533,7 @@ def status():
 def uninstall():
     manifest = load(MANIFEST)
     if manifest is None:
-        print("No t3-wake installation was found in %s." % DIR)
+        print("No grok-bot-wake installation was found in %s." % DIR)
         return
     config = load(CONFIG, {})
     secret = expand(config.get("secretFile", str(DIR / "secret")))
@@ -550,7 +551,12 @@ def uninstall():
         secret.unlink()
     for item in manifest.get("files", []):
         p = Path(item)
-        if p != secret and (p.is_file() or p.is_symlink()):
+        try:
+            resolved = p.resolve()
+        except OSError:
+            continue
+        secret_path = secret.resolve() if secret.exists() else secret
+        if resolved != secret_path and DIR in resolved.parents and (p.is_file() or p.is_symlink()):
             p.unlink()
     MANIFEST.unlink()
     if manifest.get("createdDir"):
@@ -558,7 +564,7 @@ def uninstall():
             DIR.rmdir()
         except OSError:
             pass
-    print("t3-wake uninstalled.")
+    print("grok-bot-wake uninstalled.")
     if secret.exists():
         print("Saved webhook key kept at %s." % secret)
 

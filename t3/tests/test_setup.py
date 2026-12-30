@@ -208,8 +208,14 @@ try:
     print("PASS start, stop, status and plist generation")
 
     (dest / "unrelated.txt").write_text("keep")
+    outside = tmp / "outside.txt"
+    outside.write_text("keep-outside")
+    manifest = json.loads((dest / "installed.json").read_text())
+    manifest["files"].append(str(outside))
+    (dest / "installed.json").write_text(json.dumps(manifest))
     terminal("uninstall", answers=[("Also delete the saved webhook key?", "")])
     assert not watchers()
+    assert outside.read_text() == "keep-outside"
     assert sorted(p.name for p in dest.iterdir()) == ["secret", "unrelated.txt"]
     (dest / "unrelated.txt").unlink()
     cli("install", "--webhook", url + "/hook", "--machine", "test-machine")

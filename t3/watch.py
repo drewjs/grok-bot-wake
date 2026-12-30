@@ -23,6 +23,10 @@ def parse_time(value):
 def iso(t=None):
     return (t or datetime.now(timezone.utc)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
+
 def state_of(t):
     return "needs_input" if t.get("waitingForInput") is True else (t.get("status") or "idle")
 
@@ -167,7 +171,7 @@ class Watcher:
             })
         t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as r:
                 code = r.status
         except urllib.error.HTTPError as e:
             code = e.code
