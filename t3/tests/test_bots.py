@@ -54,7 +54,7 @@ try:
     assert "clear-fallback" in out and "Webhook accepted" in out, out
     assert config()["fallback"] == "default" and "webhookUrl" not in config() and "secretFile" not in config()
     assert (dest / "secret").read_text().strip() == GOOD
-    wait_for(lambda: log().count("baseline project=other") == 2)
+    watching("other")
     finish("upgraded", "other")
     wait_for(lambda: received("upgraded") == ["/hook"])
     print("PASS old single-webhook config upgraded to a fallback bot without its key")

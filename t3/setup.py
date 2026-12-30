@@ -90,6 +90,7 @@ OLD_DIR = (Path.home() / ".t3-wake").resolve()  # the default folder before the 
 AGENTS = Path.home() / "Library" / "LaunchAgents"
 LABEL = "com.grok-bot-wake.watcher." + hashlib.sha256(str(DIR).encode()).hexdigest()[:12]
 PLIST = AGENTS / (LABEL + ".plist")
+JOB = DIR / PLIST.name  # used while start at login is off; macOS does not look here at login
 DOMAIN = "gui/%d" % os.getuid()
 
 def fail(message):
@@ -150,7 +151,7 @@ def valid_key(key):
     return bool(re.fullmatch(r"[A-Za-z0-9._~+/=-]{20,512}", key))
 
 def key_prompt(name):
-    print('In Grok Bot, open the "grok-bot-wake" routine of the bot you named "%s" here and copy its Webhook key.' % name)
+    print('In Grok Bot, open the "t3-wake" routine of the bot you named "%s" here and copy its Webhook key.' % name)
     for attempt in range(3):
         r, w = terminal()
         with r, w:
@@ -205,7 +206,8 @@ def set_login_item(on, config):
             p.unlink()
 
 def stop():
-    for label, _ in login_items():
+    labels = {LABEL, *(label for label, _ in login_items())}
+    for label in labels:
         if launch_loaded(label):
             quiet(["launchctl", "bootout", DOMAIN + "/" + label])
     for pid in processes():
@@ -214,7 +216,9 @@ def stop():
         except ProcessLookupError:
             pass
     for _ in range(50):
-        if not processes() and not any(launch_loaded(label) for label, _ in login_items()):
+        if not processes() and not any(map(launch_loaded, labels)):
+            if JOB.exists():
+                JOB.unlink()
             return
         time.sleep(0.1)
     fail("The previous watcher did not stop. Check it with: " + command("status"))
@@ -257,11 +261,17 @@ def start():
         return
     stop()
     launched = False
-    for label, path in login_items()[:1]:
+    if MAC:
+        # Always let launchd run the watcher. When T3 Code closes an agent's session, it kills the processes
+        # that the agent started, even one that has its own session and process group.
+        if not login_items():
+            save(JOB, make_plist(config))
+        label, path = (login_items() or [(LABEL, JOB)])[0]
         quiet(["launchctl", "bootstrap", DOMAIN, str(path)])
         launched = launch_loaded(label)
         if not launched:
-            print("Warning: macOS could not start the login item; starting the watcher directly.")
+            print("Warning: launchd could not run the watcher, so it was started directly. "
+                  "If an agent ran this command, the watcher may stop when the agent's session ends.")
     child = None
     if not launched:
         with open(str(DIR / "watch.out"), "ab") as out:
@@ -765,7 +775,7 @@ def install():
         bot = new_bot(name)
         bot["webhookUrl"] = args.webhook
         if not args.webhook and INTERACTIVE:
-            bot["webhookUrl"] = ask("Webhook URL of your grok-bot-wake routine in Grok Bot:")
+            bot["webhookUrl"] = ask("Webhook URL of your t3-wake routine in Grok Bot:")
         if not bot["webhookUrl"]:
             fail("Provide your own webhook URL with --webhook URL. Nothing was changed.")
         apply_routes(bot)
@@ -868,7 +878,7 @@ def status():
                 print("  " + line)
 
 def show_autostart():
-    print("Start at login: " + ("on, and macOS restarts the watcher if it crashes" if login_items() else "off"))
+    print("Start at login: " + ("on" if login_items() else "off"))
 
 def autostart():
     config = require_config()
@@ -877,7 +887,7 @@ def autostart():
             fail("Start at login is supported only on macOS.")
         on = args.bot == "on"
         restart = on or bool(processes())
-        done = launch_loaded(LABEL) and processes() if on else not login_items()
+        done = PLIST.exists() and launch_loaded(LABEL) and processes() if on else not login_items()
         if not done:
             stop()
             set_login_item(on, config)
