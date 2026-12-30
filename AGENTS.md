@@ -1,45 +1,47 @@
 # Set up grok-bot-wake
 
-These are instructions for an agent that can run commands on the Mac where the owner's T3 Code runs. The [README](README.md) explains what the tool does. This file covers how to install, change, and fix it.
+You are an agent that can run commands on the Mac where the owner's T3 Code runs. This file guides you through setting up grok-bot-wake, then covers changes and problems. The [README](README.md) explains what the tool does.
 
-Three things to know first:
+Do everything you can yourself. The owner should only have to answer one set of questions, paste a message into each Grok Bot, copy the webhook URLs, and type the keys.
+
+Know this first:
 
 - Each Grok Bot has its own webhook routine, with its own URL and its own key.
 - Each Mac needs its own install, with its own bots, keys, and routes. Nothing is shared between Macs.
 - An event goes to at most one bot. An event that matches no bot is skipped, unless the owner chose a fallback bot.
 
-## Who does what
-
 | Who | Steps |
 | --- | --- |
-| You, the agent | Check the Mac, run the setup commands, check the routes, send tests, read the log |
-| The owner | Choose which bot owns which repo, paste one message into each Grok Bot, give you each webhook URL, type each key in Terminal |
+| You, the agent | Check the Mac, ask the questions, install, add the bots, check the routes, send tests, sum up |
+| The owner | Answer the questions, paste one message into each Grok Bot, give you each webhook URL, type each key in Terminal |
 | Each Grok Bot | Create its own `grok-bot-wake` webhook routine |
 
 Rules for you:
 
 - Never ask for a key in chat. Never read, copy, or print a key or a key file. Webhook URLs are fine to use.
-- Do not run `set-key` yourself. It needs the owner at a hidden Terminal prompt.
-- Ask before you install missing software, remove a bot, or stop or uninstall a watcher that is already in use.
+- Never run `set-key` yourself. It needs the owner at a hidden Terminal prompt.
+- Ask before you install missing software, turn on start at login, remove a bot, or stop or uninstall a watcher that is already in use.
 - Do not add projects or change settings in T3 Code. The wake-up does not need it.
 - The examples use made-up values such as `website`, `acme/website`, and `https://example.com/website-hook`. Replace them.
 
 ## Choose a task
 
-- Nothing is installed on this Mac yet: [Install](#install). It covers one bot or several.
+- Nothing is installed on this Mac yet: [Set up this Mac](#set-up-this-mac), for one bot or several
 - This Mac is set up, and the owner has another one: [Set up another Mac](#set-up-another-mac)
 - One more bot: [Add a bot later](#add-a-bot-later)
 - A repo should wake a different bot: [Move a repo to another bot](#move-a-repo-to-another-bot)
-- A newer version, or an install from before named bots: [Upgrade](#upgrade)
+- A newer version, or an install in `~/.t3-wake`: [Upgrade](#upgrade)
 - A wake-up did not arrive: [Troubleshooting](#troubleshooting)
 
-If `~/.t3-wake/installed.json` exists, grok-bot-wake is already installed on this Mac.
+It is already installed on this Mac if `installed.json` exists in `~/.grok-bot-wake`, or in `~/.t3-wake` for older versions.
 
-## Install
+## Set up this Mac
+
+Follow these steps in order.
 
 ### 1. Check the Mac
 
-This works only on macOS, and only with T3 Code as the source. If the owner wants Claude, on desktop or in the cloud, as a direct source, stop and say that it is not available yet.
+This works only on macOS, and only with T3 Code. If the owner wants wake-ups from another client, such as Claude outside T3 Code, stop and say that it is planned but not available yet.
 
 Get the repository and run the check. It changes nothing.
 
@@ -58,14 +60,14 @@ Every line should start with `OK`. If not:
 
 If you needed `--t3` or `--t3-home` here, pass it to `install` too.
 
-### 2. Ask the owner
+### 2. Ask everything at once
 
-Ask all of this at once:
+Ask the owner all of this in one message:
 
 - Which Grok Bots should be woken, and which repos does each one own, as `owner/name`? A repo can belong to only one bot.
 - Should one bot also receive everything that matches no bot? The default is no. If there is only one bot, ask whether it should receive every event.
 - Which machine name should appear in notifications? The default is the Mac's hostname.
-- Should the watcher start at login? The default is no, which means it must be started again after each restart. Say that start at login has not been verified yet.
+- Should the watcher start at login? Recommend yes. Otherwise wake-ups stop after each restart of the Mac until someone starts the watcher again. It also restarts the watcher if it crashes. Turn it on only if the owner says yes.
 
 Pick a short name for each bot, such as `website` or `api`. Use lower-case letters, digits, and hyphens.
 
@@ -95,7 +97,7 @@ If you are one of these Grok Bots, create your own routine this way. The other b
 
 The owner then opens the `grok-bot-wake` routine panel in each bot and gives you its **webhook URL**. Keep track of which URL belongs to which bot. The **Webhook key** is in the same panel. The owner needs it in step 6 and must not send it to you.
 
-### 4. Install with the first bot
+### 4. Install, with the first bot
 
 ```sh
 python3 -B t3/setup.py install website --non-interactive --webhook "https://example.com/website-hook" --repo acme/website --machine "studio-mac" --no-autostart
@@ -103,24 +105,25 @@ python3 -B t3/setup.py install website --non-interactive --webhook "https://exam
 
 - Repeat `--repo` for each repo the bot owns.
 - For a T3 project with no git remote, use `--project "Release notes"` with its exact T3 name.
-- Leave out `--machine` to use the hostname. Use `--autostart` instead of `--no-autostart` only if the owner said yes.
+- Leave out `--machine` to use the hostname.
+- If the owner said yes to start at login, use `--autostart` instead of `--no-autostart`.
 
-This installs into `~/.t3-wake` and starts the watcher. From here on, use the installed `~/.t3-wake/setup.py`. The cloned repository is no longer needed.
+This installs into `~/.grok-bot-wake`, starts the watcher, and adds a `grok-bot-wake` command to `~/.local/bin` or `~/bin` if one of them is on the PATH. The cloned repository is no longer needed.
 
-To install somewhere else, add `--dir /path` to this command and to every later one.
+The rest of this file uses the short command. If the installer says it could not add it, or a shell does not find it, write `python3 ~/.grok-bot-wake/setup.py` in place of `grok-bot-wake`. This also applies to the commands you give the owner, because their Terminal can have a different PATH.
 
 ### 5. Add the other bots and the fallback
 
 If there are more bots, run this once for each of them, with that bot's own URL and repos:
 
 ```sh
-python3 ~/.t3-wake/setup.py add-bot api --webhook "https://example.com/api-hook" --repo acme/api --repo acme/billing
+grok-bot-wake add-bot api --webhook "https://example.com/api-hook" --repo acme/api --repo acme/billing
 ```
 
 If the owner chose a fallback bot, or wants their only bot to receive every event, set it now. Without this, unmatched events are skipped.
 
 ```sh
-python3 ~/.t3-wake/setup.py set-fallback website
+grok-bot-wake set-fallback website
 ```
 
 ### 6. The owner enters the keys
@@ -128,8 +131,8 @@ python3 ~/.t3-wake/setup.py set-fallback website
 Give the owner one command for each bot, and say which bot each key comes from:
 
 ```sh
-python3 ~/.t3-wake/setup.py set-key website
-python3 ~/.t3-wake/setup.py set-key api
+grok-bot-wake set-key website
+grok-bot-wake set-key api
 ```
 
 The owner runs them in their own Terminal, one at a time. For each one, they copy the Webhook key from that bot's routine panel and paste it into the hidden prompt. Nothing appears while they paste. Wait until they say they are done.
@@ -139,7 +142,7 @@ If a key is already saved, the command first asks whether to keep it. To replace
 ### 7. Check the routes
 
 ```sh
-python3 ~/.t3-wake/setup.py routes
+grok-bot-wake routes
 ```
 
 This is a dry run and sends nothing. It lists every T3 project on this Mac, like this:
@@ -159,29 +162,50 @@ Note: acme/billing matches no T3 project on this Mac. Names only match projects 
 Tell the owner that each bot is about to get a test message. Then run this once for each bot:
 
 ```sh
-python3 ~/.t3-wake/setup.py test website
-python3 ~/.t3-wake/setup.py test api
+grok-bot-wake test website
+grok-bot-wake test api
 ```
 
 `Webhook accepted the test message` means the URL and key work. Ask the owner to confirm that the right bot, and only that bot, reported each test. If not, see [Troubleshooting](#troubleshooting).
 
-### 9. Try a real thread
+### 9. Offer a real test
 
-Ask first, because this uses the owner's coding provider. In a T3 project that `routes` sends to a bot, start a thread titled `grok-bot-wake test` with this message: `Reply with the word done. Do not use tools or change any files.`
+This step is optional. Ask first, because it uses the owner's coding provider. In a T3 project that `routes` sends to a bot, start a thread titled `grok-bot-wake test` with this message: `Reply with the word done. Do not use tools or change any files.`
 
 When it finishes, run:
 
 ```sh
-python3 ~/.t3-wake/setup.py status
+grok-bot-wake status
 ```
 
 The recent log should have three lines for the thread: `detected`, `routed` with the bot's name, and `post` ending in `HTTP 200`. Confirm with the owner that the bot reported it.
 
-Then tell the owner which checks passed, which you could not confirm, and whether the watcher has to be started by hand after a restart. If they want their bots to read and answer threads too, see [Let a bot reply to threads](#let-a-bot-reply-to-threads).
+### 10. Finish
+
+Run `grok-bot-wake status` once more. Then sum up for the owner, using the real names and only what you confirmed:
+
+```text
+grok-bot-wake is running on studio-mac.
+
+- acme/website wakes the website bot
+- acme/api and acme/billing wake the api bot
+- Anything else wakes nobody
+
+Start at login is on. Both bots received their test message.
+
+Worth remembering:
+  grok-bot-wake status    Is it running, and what did it do last?
+  grok-bot-wake routes    Which project wakes which bot?
+  grok-bot-wake stop      Pause wake-ups. Use start to resume.
+
+To add a bot or move a repo, ask your agent to read AGENTS.md again.
+```
+
+If start at login is off, say that the watcher needs `grok-bot-wake start` after each restart of the Mac, and that `grok-bot-wake autostart on` changes that. If a check failed or was skipped, say so. If the owner wants their bots to read and answer threads too, offer [Let a bot reply to threads](#let-a-bot-reply-to-threads).
 
 ## Add a bot later
 
-1. Ask which repos the new bot owns. Run `python3 ~/.t3-wake/setup.py bots` to see what the other bots own. If a repo already has a bot, [move it](#move-a-repo-to-another-bot).
+1. Ask which repos the new bot owns. Run `grok-bot-wake bots` to see what the other bots own. If a repo already has a bot, [move it](#move-a-repo-to-another-bot).
 2. The owner pastes the [routine message](#3-create-a-routine-in-each-grok-bot) into the new Grok Bot and gives you its webhook URL.
 3. Run `add-bot`, as in [step 5](#5-add-the-other-bots-and-the-fallback).
 4. The owner runs `set-key` for the new bot, as in [step 6](#6-the-owner-enters-the-keys).
@@ -196,9 +220,9 @@ The running watcher picks up bot changes within a few seconds. It does not need 
 Take the repo away from the old bot first, then give it to the new one:
 
 ```sh
-python3 ~/.t3-wake/setup.py update-bot api --remove-repo acme/billing
-python3 ~/.t3-wake/setup.py update-bot website --repo acme/billing
-python3 ~/.t3-wake/setup.py routes
+grok-bot-wake update-bot api --remove-repo acme/billing
+grok-bot-wake update-bot website --repo acme/billing
+grok-bot-wake routes
 ```
 
 Keys and routines stay as they are. Do this on each Mac that has the repo. Between the two commands the repo has no owner, so run them right after each other.
@@ -210,59 +234,74 @@ Keys and routines stay as they are. Do this on each Mac that has the repo. Betwe
 - `remove-bot api` removes the bot and its key. Its repos then match no bot.
 - `set-fallback website` and `clear-fallback` choose who gets unmatched events.
 
+### Start at login
+
+```sh
+grok-bot-wake autostart on
+grok-bot-wake autostart off
+grok-bot-wake autostart status
+```
+
+When it is on, macOS starts the watcher at login and restarts it if it crashes. `grok-bot-wake stop` still stops it, until you run `start` or the owner logs in again. Turning it on also starts the watcher, and macOS may show a notice about a new background item. Turning it off leaves a running watcher running.
+
 ## Set up another Mac
 
 The same Grok Bots can be woken from several Macs. Each Mac reports only the threads that run in its own T3 Code.
 
-1. On the first Mac, run `python3 ~/.t3-wake/setup.py bots`. It shows each bot's name, webhook URL, and repos, and never shows a key.
-2. On the new Mac, follow [Install](#install) with those same names, URLs, and repos. Skip step 3, because the bots already have their routines.
+1. On the first Mac, run `grok-bot-wake bots`. It shows each bot's name, webhook URL, and repos, and never shows a key.
+2. On the new Mac, follow [Set up this Mac](#set-up-this-mac) with those same names, URLs, and repos. Skip step 3, because the bots already have their routines.
 3. Use a different machine name, so the owner can tell the Macs apart.
-4. The owner enters every key again on the new Mac. They are the same keys as on the first Mac, from the same routine panels. Do not copy `~/.t3-wake` between Macs.
+4. The owner enters every key again on the new Mac. They are the same keys as on the first Mac, from the same routine panels. Do not copy `~/.grok-bot-wake` between Macs.
 5. Check `routes` on the new Mac. Repos are matched by git remote, so different folders and project names are fine. Projects matched with `--project` need the same T3 name on both Macs.
 
 Later changes to bots or repos must be made on each Mac.
 
 ## Upgrade
 
-This restarts the watcher and sends a real test to every bot that has a key, so tell the owner first. Get a fresh copy of the repository, then run this from its folder:
+Tell the owner first: this restarts the watcher and sends a real test to every bot that has a key. Get a fresh copy of the repository, then run this from its folder:
 
 ```sh
 python3 -B t3/setup.py install --non-interactive
 ```
 
-It keeps the bots, keys, settings, and log. Do not pass a bot name or repos here.
+It keeps the bots, keys, settings, and log. Do not pass a bot name or repos here. If the install is in a folder of its own, add `--dir /path`.
 
-An install from before named bots becomes one bot named `default`. It keeps its key and is the fallback, so it still receives every event. Nothing more is needed. If the owner wants several bots:
+**From `~/.t3-wake`.** Older versions used this folder. The same command moves everything to `~/.grok-bot-wake`, replaces an old login item, and removes the old files. No key has to be entered again. If the move fails, the old install is put back, and it is safe to run the command again. If both folders are in use, it changes nothing and says so. Ask the owner which one to keep, then uninstall the other with `python3 ~/.t3-wake/setup.py uninstall --delete-key` or `python3 ~/.grok-bot-wake/setup.py uninstall --delete-key`.
 
-1. Give `default` the repos it should keep: `python3 ~/.t3-wake/setup.py update-bot default --repo acme/website`
+**From before named bots.** The single webhook becomes one bot named `default`. It keeps its key and is the fallback, so it still receives every event. Nothing more is needed. If the owner wants several bots:
+
+1. Give `default` the repos it should keep: `grok-bot-wake update-bot default --repo acme/website`
 2. [Add the other bots](#add-a-bot-later).
-3. When `routes` looks right, turn the fallback off: `python3 ~/.t3-wake/setup.py clear-fallback`
+3. When `routes` looks right, turn the fallback off: `grok-bot-wake clear-fallback`
 
 The old routine keeps working. To have it report the project and repo too, paste the [routine message](#3-create-a-routine-in-each-grok-bot) into that bot again.
+
+After any upgrade, check `grok-bot-wake status`. If start at login is off, offer to [turn it on](#start-at-login).
 
 ## Troubleshooting
 
 Start with these two. `status` shows only the last five log lines, so read more of the log if the event is older.
 
 ```sh
-python3 ~/.t3-wake/setup.py status
-tail -n 50 ~/.t3-wake/watch.log
+grok-bot-wake status
+tail -n 50 ~/.grok-bot-wake/watch.log
 ```
 
 Find the thread by its title in a `detected` line. The `routed`, `skipped`, or `post` lines after it have the same thread ID.
 
 | What you see | What it means | What to do |
 | --- | --- | --- |
-| `Watcher is stopped.` | The Mac restarted, or someone stopped it | Run `python3 ~/.t3-wake/setup.py start`. If it fails, read the end of `~/.t3-wake/watch.out`. Events from while it was stopped are lost. |
+| `command not found: grok-bot-wake` | The command's folder is not on this shell's PATH | Use `python3 ~/.grok-bot-wake/setup.py` instead. |
+| `Watcher is stopped.` | Someone stopped it, or the Mac restarted and start at login is off | Run `grok-bot-wake start`, and offer [start at login](#start-at-login). If it fails, read the end of `~/.grok-bot-wake/watch.out`. Events from while it was stopped are lost. |
 | No `detected` line for the thread | The watcher saw no change, or could not read the thread | Look for the `poll error` and `discovery error` lines below. Threads that ended before the watcher started are not reported. |
 | No `detected` line for an approval request | The thread never asked | A thread asks only if its [permission mode](https://github.com/pingdotgg/t3code/blob/main/docs/user/permission-modes.md) and provider support it. Wake-ups for approvals are not confirmed yet. |
 | `skipped thread=… no bot owns it and there is no fallback` | No bot matches the project | Run `routes`. Then give the repo to a bot with `update-bot`, or choose a fallback. |
 | `routed thread=…` with the wrong `bot=` | The repo belongs to another bot, or the fallback took it | [Move the repo](#move-a-repo-to-another-bot), or give it to a bot. |
 | `-> HTTP 401` or `-> HTTP 403`, or `Wrong key` from `test` | The key does not belong to that URL | The owner runs `set-key NAME`, answers `n` to replace the key, and pastes the key from that same bot's panel. |
 | `-> skipped (no secret file yet)` or `No webhook key saved` | No key has been entered, or the URL changed | The owner runs `set-key NAME`. |
-| `-> skipped (secret file must be chmod 600)` | Other users could read the key file | Run `chmod 600` on that bot's file: `~/.t3-wake/secret-NAME`, or `~/.t3-wake/secret` for `default`. |
+| `-> skipped (secret file must be chmod 600)` | Other users could read the key file | Run `chmod 600` on that bot's file: `~/.grok-bot-wake/secret-NAME`, or `~/.grok-bot-wake/secret` for `default`. |
 | `poll error … could not read the git remote of FOLDER` | The project's folder is missing, or Git cannot read it | Fix the folder, or remove the project in T3. Until then the event is held, not sent. |
-| `poll error … t3 thread list exited` | The `t3` command failed | Check that T3 Code is open, then run `python3 ~/.t3-wake/setup.py check`. |
+| `poll error … t3 thread list exited` | The `t3` command failed | Check that T3 Code is open, then run `grok-bot-wake check`. |
 | `T3's database is not in the expected format` | A T3 update changed its database | Nothing is sent until grok-bot-wake supports it. [Upgrade](#upgrade), or report it as an issue in this repository. |
 | `discovery error` | T3's database could not be read | Check that T3 Code is installed and open, then run `check`. |
 | `config error` | `config.json` was edited by hand and is not valid | Read the rest of the line and fix that entry. |
@@ -293,15 +332,15 @@ See T3's [Outside agents](https://github.com/pingdotgg/t3code/blob/main/docs/use
 ## Stop, start, and uninstall
 
 ```sh
-python3 ~/.t3-wake/setup.py stop
-python3 ~/.t3-wake/setup.py start
+grok-bot-wake stop
+grok-bot-wake start
 ```
 
-Before uninstalling, ask whether to delete the saved keys. Keeping them helps only if the same first bot is reinstalled with the same webhook URL. Otherwise delete them. Bots added after it with `add-bot` always need their key entered again. Then run one of these:
+Before uninstalling, ask whether to delete the saved keys. A kept key is reused only when a bot with the same name and the same webhook URL is set up again. Otherwise it is deleted. Then run one of these:
 
 ```sh
-python3 ~/.t3-wake/setup.py uninstall --non-interactive --keep-key
-python3 ~/.t3-wake/setup.py uninstall --non-interactive --delete-key
+grok-bot-wake uninstall --non-interactive --keep-key
+grok-bot-wake uninstall --non-interactive --delete-key
 ```
 
-This removes the watcher's files and its login item. Leave the routines in the Grok Bots unless the owner asks to delete them, because other Macs may still use them.
+This removes the watcher's files, its login item, and the `grok-bot-wake` command. Leave the routines in the Grok Bots unless the owner asks to delete them, because other Macs may still use them.

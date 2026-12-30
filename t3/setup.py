@@ -29,14 +29,14 @@ SOURCE = Path(__file__).resolve().parent
 MAC = sys.platform == "darwin"
 
 parser = argparse.ArgumentParser(
-    prog="python3 setup.py",
+    prog="grok-bot-wake",
     description="Install or manage grok-bot-wake for T3 Code. With no command, install or upgrade.")
 parser.add_argument("action", nargs="?", default="install",
     choices=["install", "check", "bots", "add-bot", "update-bot", "remove-bot", "set-fallback", "clear-fallback",
-             "routes", "set-key", "test", "status", "stop", "start", "uninstall", "plist"])
-parser.add_argument("bot", nargs="?", help="bot name, for install, set-key, test and the bot commands")
-default_install = str(SOURCE) if (SOURCE / "installed.json").exists() else "~/.t3-wake"
-parser.add_argument("--dir", default=default_install, help="installation folder (default: ~/.t3-wake)")
+             "routes", "set-key", "test", "status", "stop", "start", "autostart", "uninstall", "plist"])
+parser.add_argument("bot", nargs="?", metavar="name", help="bot name, or on, off or status for autostart")
+default_install = str(SOURCE) if (SOURCE / "installed.json").exists() else "~/.grok-bot-wake"
+parser.add_argument("--dir", default=default_install, help="installation folder (default: ~/.grok-bot-wake)")
 parser.add_argument("--t3", help="path to the T3 Code command")
 parser.add_argument("--t3-home", help="T3 Code data folder (default: ~/.t3)")
 parser.add_argument("--webhook", help="URL of the bot's own webhook-triggered Grok Bot routine")
@@ -57,7 +57,8 @@ removal.add_argument("--delete-key", action="store_true", help="also delete the 
 removal.add_argument("--keep-key", action="store_true", help="keep the saved key during uninstall")
 args = parser.parse_intermixed_args(sys.argv[1:])  # Python 3.9 needs this for "add-bot --dir X name"
 # Refuse options that the chosen command would otherwise ignore.
-if args.bot and args.action not in ("install", "add-bot", "update-bot", "remove-bot", "set-fallback", "set-key", "test"):
+if args.bot and args.action not in ("install", "add-bot", "update-bot", "remove-bot", "set-fallback", "set-key", "test",
+                                     "autostart"):
     parser.error("%s does not take a bot name" % args.action)
 if not args.bot and args.action in ("add-bot", "update-bot", "remove-bot", "set-fallback"):
     parser.error("%s needs a bot name" % args.action)
@@ -84,11 +85,11 @@ DIR = DIR.resolve()
 WATCH = DIR / "watch.py"
 CONFIG = DIR / "config.json"
 MANIFEST = DIR / "installed.json"
-default_dir = (Path.home() / ".t3-wake").resolve()
-LABEL = "com.t3-wake.watcher"
-if DIR != default_dir:
-    LABEL += "." + hashlib.sha256(str(DIR).encode()).hexdigest()[:12]
-PLIST = Path.home() / "Library" / "LaunchAgents" / (LABEL + ".plist")
+DEFAULT_DIR = (Path.home() / ".grok-bot-wake").resolve()
+OLD_DIR = (Path.home() / ".t3-wake").resolve()  # the default folder before the tool was renamed
+AGENTS = Path.home() / "Library" / "LaunchAgents"
+LABEL = "com.grok-bot-wake.watcher." + hashlib.sha256(str(DIR).encode()).hexdigest()[:12]
+PLIST = AGENTS / (LABEL + ".plist")
 DOMAIN = "gui/%d" % os.getuid()
 
 def fail(message):
@@ -171,10 +172,10 @@ def quiet(cmd, timeout=20):
     except (OSError, subprocess.TimeoutExpired):
         return None
 
-def processes():
+def processes(folder=DIR):
     out = subprocess.check_output(["ps", "-ax", "-o", "pid=,stat=,command="], universal_newlines=True)
     found = []
-    pattern = re.compile(r"(?:^|\s)" + re.escape(str(WATCH)) + r"(?:\s|$)")
+    pattern = re.compile(r"(?:^|\s)" + re.escape(str(folder / "watch.py")) + r"(?:\s|$)")
     for line in out.splitlines():
         parts = line.strip().split(None, 2)
         if len(parts) == 3 and parts[0].isdigit():
@@ -183,28 +184,40 @@ def processes():
                 found.append(pid)
     return found
 
-def launch_loaded():
-    if not MAC:
-        return False
-    r = quiet(["launchctl", "print", DOMAIN + "/" + LABEL])
+def login_items(folder=DIR):
+    """Return the (label, file) of each login item for a folder, including one from before the rename."""
+    digest = hashlib.sha256(str(folder).encode()).hexdigest()[:12]
+    old_name = "com.t3-wake.watcher" + ("" if folder == OLD_DIR else "." + digest)
+    files = [AGENTS / (name + ".plist") for name in ("com.grok-bot-wake.watcher." + digest, old_name)]
+    return [(plistlib.loads(p.read_bytes())["Label"], p) for p in files if MAC and p.exists()]
+
+def launch_loaded(label):
+    r = quiet(["launchctl", "print", DOMAIN + "/" + label])
     return r is not None and r.returncode == 0
 
+def set_login_item(on, config):
+    """Create or remove the login item. The watcher must be stopped."""
+    if on:
+        AGENTS.mkdir(parents=True, exist_ok=True)
+        save(PLIST, make_plist(config))
+    for _, p in login_items():
+        if not on or p != PLIST:
+            p.unlink()
+
 def stop():
-    manifest = load(MANIFEST, {})
-    if manifest.get("launchAgent") and launch_loaded():
-        quiet(["launchctl", "bootout", DOMAIN + "/" + LABEL])
-    pids = processes()
-    for pid in pids:
+    for label, _ in login_items():
+        if launch_loaded(label):
+            quiet(["launchctl", "bootout", DOMAIN + "/" + label])
+    for pid in processes():
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
     for _ in range(50):
-        if not processes():
+        if not processes() and not any(launch_loaded(label) for label, _ in login_items()):
             return
         time.sleep(0.1)
-    fail("The previous watcher did not stop. Check it with: python3 %s status --dir %s" % (
-        shlex.quote(str(DIR / "setup.py")), shlex.quote(str(DIR))))
+    fail("The previous watcher did not stop. Check it with: " + command("status"))
 
 def launcher_path(t3):
     dirs = [str(Path(t3).parent), str(Path(t3).resolve().parent), str(Path(sys.executable).parent)]
@@ -227,7 +240,8 @@ def make_plist(config):
         },
         "WorkingDirectory": str(DIR),
         "RunAtLoad": True,
-        "KeepAlive": False,
+        "KeepAlive": {"SuccessfulExit": False},  # restart after a crash, but not after a normal stop
+        "ThrottleInterval": 10,
         "StandardOutPath": str(DIR / "watch.out"),
         "StandardErrorPath": str(DIR / "watch.out"),
         "Umask": 0o077,
@@ -241,13 +255,11 @@ def start():
     if len(current) == 1:
         print("Watcher is already running (pid %d)." % current[0])
         return
-    if len(current) > 1:
-        stop()
-    manifest = load(MANIFEST, {})
+    stop()
     launched = False
-    if MAC and manifest.get("launchAgent") and PLIST.exists():
-        r = quiet(["launchctl", "bootstrap", DOMAIN, str(PLIST)])
-        launched = r is not None and r.returncode == 0
+    for label, path in login_items()[:1]:
+        quiet(["launchctl", "bootstrap", DOMAIN, str(path)])
+        launched = launch_loaded(label)
         if not launched:
             print("Warning: macOS could not start the login item; starting the watcher directly.")
     child = None
@@ -367,7 +379,7 @@ def test_webhook(config, name):
     key = expand(bot["secretFile"]).read_text().strip()
     req = urllib.request.Request(bot["webhookUrl"], data=json.dumps(payload).encode(), method="POST",
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + key,
-                 "User-Agent": "t3-wake"})
+                 "User-Agent": "grok-bot-wake"})
     try:
         with urllib.request.build_opener(watch.NoRedirect()).open(req, timeout=15) as r:
             code = r.status
@@ -402,12 +414,42 @@ def migrate(config):
 def require_config():
     config = migrate(load(CONFIG))
     if not config:
+        if DIR == DEFAULT_DIR and (OLD_DIR / "installed.json").exists():
+            fail("grok-bot-wake is still installed in %s. Run install to move it to %s." % (OLD_DIR, DIR))
         fail("grok-bot-wake is not installed in %s." % DIR)
     return config
 
 def command(action):
-    return "python3 %s %s --dir %s" % (
-        shlex.quote(str(DIR / "setup.py")), action, shlex.quote(str(DIR)))
+    link = load(MANIFEST, {}).get("command")
+    start = "grok-bot-wake" if link and is_our_link(link) else "python3 " + shlex.quote(str(DIR / "setup.py"))
+    return start + " " + action
+
+def is_our_link(link):
+    return os.path.islink(link) and os.readlink(link) == str(DIR / "setup.py")
+
+def install_command():
+    """Link a grok-bot-wake command from a folder in the owner's home that is already on PATH."""
+    manifest = load(MANIFEST, {})
+    if manifest.get("command") and is_our_link(manifest["command"]):
+        return
+    found = shutil.which("grok-bot-wake")
+    if found and is_our_link(found):  # left over from this same folder
+        manifest["command"] = found
+        save_json(MANIFEST, manifest)
+        return
+    if found:
+        print("%s already exists and was left alone, so there is no short command for this installation." % found)
+    else:
+        on_path = [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        for link in (Path.home() / ".local/bin/grok-bot-wake", Path.home() / "bin/grok-bot-wake"):
+            if os.path.realpath(link.parent) in on_path and os.access(link.parent, os.W_OK) and not os.path.lexists(link):
+                manifest["command"] = str(link)
+                save_json(MANIFEST, manifest)
+                link.symlink_to(DIR / "setup.py")
+                print("Installed the command %s." % link)
+                return
+        print("Neither ~/.local/bin nor ~/bin is a folder on your PATH where the grok-bot-wake command can be added.")
+    print("Use this instead: python3 %s COMMAND" % shlex.quote(str(DIR / "setup.py")))
 
 def routes_of(config):
     try:
@@ -416,7 +458,20 @@ def routes_of(config):
         fail("%s Nothing was changed." % e)
 
 def is_key(path):
-    return path.name == "secret" or path.name.startswith("secret-")
+    return path.name.startswith("secret")
+
+def url_note(bot):
+    """The file that says which webhook URL a kept key belongs to, as a hash, and its contents."""
+    secret = expand(bot["secretFile"])
+    return secret.with_name(secret.name + ".url"), hashlib.sha256(bot["webhookUrl"].encode()).hexdigest()
+
+def claim_kept_key(bot):
+    """Reuse a key kept by uninstall only if it belongs to this webhook URL."""
+    note, digest = url_note(bot)
+    if not note.exists() or note.read_text() != digest:
+        drop_key(bot["secretFile"])
+    if note.exists():
+        note.unlink()
 
 def has_key(bot):
     secret = expand(bot["secretFile"])
@@ -460,7 +515,7 @@ def new_bot(name):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
         fail("Bot names use 1 to 40 lower-case letters, digits and hyphens. Nothing was changed.")
     secret = DIR / ("secret" if name == "default" else "secret-" + name)
-    return {"webhookUrl": None, "secretFile": str(secret), "repos": [], "projects": []}
+    return {"webhookUrl": "", "secretFile": str(secret), "repos": [], "projects": []}
 
 def apply_routes(bot):
     """Add and remove the repos and projects given on the command line."""
@@ -481,7 +536,7 @@ def drop_key(path):
     """Delete a key whose webhook changed, so it is never sent to another URL."""
     if path and expand(path).exists():
         expand(path).unlink()
-        print("Deleted the webhook key saved for the old webhook.")
+        print("Deleted the webhook key saved for another webhook.")
 
 def save_bots(config, stale_key=None):
     routes_of(config)
@@ -507,11 +562,15 @@ def add_bot():
     bot["webhookUrl"] = args.webhook
     apply_routes(bot)
     config["bots"][name] = bot
-    # A key left by an earlier bot of this name must not go to the new URL.
-    save_bots(config, stale_key=bot["secretFile"])
+    routes_of(config)
+    claim_kept_key(bot)
+    save_bots(config)
     print("Added bot %s." % name)
     if not bot["repos"] and not bot["projects"]:
         print("It owns nothing yet. Add a repo with: " + command("update-bot %s --repo owner/name" % name))
+    if has_key(bot):
+        print("It uses the key kept for this webhook when grok-bot-wake was uninstalled.")
+        return
     print("The owner must now save its webhook key in their own terminal:")
     print("  " + command("set-key " + name))
 
@@ -597,12 +656,98 @@ def validate_webhook(value):
     if parsed.username or parsed.password:
         fail("Webhook URL must not contain a username or password.")
 
+def move_path(value):
+    """Return where a file of the old default folder goes. Files kept elsewhere stay there."""
+    path = expand(value)
+    return str(DIR / path.name) if path.parent.resolve() == OLD_DIR else value
+
+def begin_move(config):
+    """Copy the old default installation here. It stays complete until finish_move, so it can be restored."""
+    run_in(OLD_DIR, "stop")
+    shutil.rmtree(str(DIR), ignore_errors=True)  # empty, or our own unfinished copy
+    DIR.mkdir(mode=0o700)
+    save_json(MANIFEST, {"files": [config["logFile"]], "createdDir": True, "movingFrom": str(OLD_DIR)})
+    for path in [config["logFile"]] + [bot["secretFile"] for bot in config["bots"].values()]:
+        old = OLD_DIR / Path(path).name
+        if Path(path).parent == DIR and old.exists():
+            save(Path(path), old.read_bytes())
+
+def finish_move(config):
+    """Remove what the tool created in the old folder. Safe to repeat."""
+    manifest = load(MANIFEST, {})
+    manifest.pop("movingFrom", None)
+    manifest["cleaningUp"] = True
+    save_json(MANIFEST, manifest)
+    for bot in config["bots"].values():
+        old = OLD_DIR / Path(bot["secretFile"]).name
+        if Path(bot["secretFile"]).parent == DIR and old.exists():
+            old.unlink()
+    if (OLD_DIR / "installed.json").exists():
+        run_in(OLD_DIR, "uninstall", "--keep-key")
+    del manifest["cleaningUp"]
+    save_json(MANIFEST, manifest)
+    print("Moved the installation from %s to %s." % (OLD_DIR, DIR))
+    if OLD_DIR.exists():
+        print("%s still holds other files, so the folder was not removed." % OLD_DIR)
+
+def run_in(folder, *command):
+    r = subprocess.run([sys.executable, "-B", str(SOURCE / "setup.py"), *command, "--non-interactive", "--dir", str(folder)],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    if r.returncode != 0:
+        fail("Could not %s the installation in %s:\n%s" % (command[0], folder, r.stdout))
+
+def write_install(config, auto, stale_key):
+    """Write the files, then start the watcher. It must be stopped."""
+    manifest = load(MANIFEST, {})
+    created_dir = not DIR.exists() or all(is_key(p) for p in DIR.iterdir())
+    DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    legacy = WATCH.exists() and not manifest
+    owned = set(manifest.get("files", []))
+    if (DIR / "watch.pid").exists():
+        (DIR / "watch.pid").unlink()
+
+    installed_setup = DIR / "setup.py"
+    for p in [WATCH, CONFIG, installed_setup, DIR / "watch.pid", DIR / "watch.lock",
+              DIR / "watch.out", expand(config["logFile"])]:
+        if not p.exists() or legacy or str(p) in owned:
+            owned.add(str(p))
+        elif p in (WATCH, CONFIG):
+            owned.add(str(p))
+
+    manifest["files"] = sorted(owned)
+    manifest["createdDir"] = bool(manifest.get("createdDir") or created_dir)
+    manifest.pop("launchAgent", None)  # from older versions
+    save_json(MANIFEST, manifest)
+    if SOURCE != DIR:
+        save(WATCH, (SOURCE / "watch.py").read_bytes())
+        save(installed_setup, (SOURCE / "setup.py").read_bytes())
+    os.chmod(str(installed_setup), 0o700)
+    drop_key(stale_key)
+    save_json(CONFIG, config)
+    for bot in config["bots"].values():
+        if expand(bot["secretFile"]).exists():
+            os.chmod(bot["secretFile"], 0o600)
+    set_login_item(auto, config)
+    start()
+
 def install():
+    manifest = load(MANIFEST, {})
+    moving = DIR == DEFAULT_DIR and (OLD_DIR / "installed.json").exists() and not manifest.get("cleaningUp")
+    if moving and DIR.is_dir() and any(DIR.iterdir()) and "movingFrom" not in manifest:
+        fail("Both %s and %s hold files of grok-bot-wake. Uninstall the one you do not want, or move its files away, "
+             "then run install again. Nothing was changed." % (OLD_DIR, DIR))
     if DIR.is_dir() and any(not is_key(p) for p in DIR.iterdir()) and not WATCH.exists() and not MANIFEST.exists():
         fail("%s is not empty and does not look like a grok-bot-wake installation. Choose another folder." % DIR)
-    before = load(CONFIG, {})
+    if moving and SOURCE == DIR:
+        fail("Run install from the repository to finish moving %s. Nothing was changed." % OLD_DIR)
+    before = load(OLD_DIR / "config.json" if moving else CONFIG, {})
     old = migrate(before)
-    manifest = load(MANIFEST, {})
+    if moving:
+        if not old:
+            fail("%s has no config.json, so it cannot be moved. Nothing was changed." % OLD_DIR)
+        old["logFile"] = move_path(old["logFile"])
+        for bot in old["bots"].values():
+            bot["secretFile"] = move_path(bot["secretFile"])
     config = dict(old)
     stale_key = None
     if old:
@@ -630,8 +775,6 @@ def install():
         validate_webhook(bot["webhookUrl"] or "")
     routes_of(config)
     t3, t3_home, path = preflight(old)
-    source_watch = SOURCE / "watch.py"
-    source_setup = SOURCE / "setup.py"
 
     config["t3Home"] = str(t3_home)
     config["t3Command"] = t3
@@ -655,58 +798,34 @@ def install():
     if args.autostart is not None:
         auto = args.autostart
     elif INTERACTIVE:
-        auto = yes("Start automatically at login?", False)
+        auto = yes("Start automatically at login?", bool(login_items(OLD_DIR if moving else DIR)))
     else:
-        auto = bool(manifest.get("launchAgent", False))
+        auto = bool(login_items(OLD_DIR if moving else DIR))
     if auto and not MAC:
         print("Starting automatically at login is not supported yet on Linux. The watcher will run now, but won't start at login.")
         auto = False
-    if auto and PLIST.exists() and not manifest.get("launchAgent"):
-        fail("%s already exists and wasn't created by this setup script. Nothing was changed." % PLIST)
 
+    if not old:
+        claim_kept_key(config["bots"][name])
     stop()
-    created_dir = not DIR.exists() or all(is_key(p) for p in DIR.iterdir())
-    DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    legacy = WATCH.exists() and not manifest
-    owned = set(manifest.get("files", []))
-    if (DIR / "watch.pid").exists():
-        (DIR / "watch.pid").unlink()
-
-    installed_setup = DIR / "setup.py"
-    for p in [WATCH, CONFIG, installed_setup, DIR / "watch.pid", DIR / "watch.lock",
-              DIR / "watch.out", expand(config["logFile"])]:
-        if not p.exists() or legacy or str(p) in owned:
-            owned.add(str(p))
-        elif p in (WATCH, CONFIG):
-            owned.add(str(p))
-
-    manifest = {
-        "files": sorted(owned),
-        "createdDir": bool(manifest.get("createdDir") or created_dir),
-        "launchAgent": bool(manifest.get("launchAgent", False)),
-    }
-    save_json(MANIFEST, manifest)
-    if source_watch.resolve() != WATCH.resolve():
-        save(WATCH, source_watch.read_bytes())
-    if source_setup.resolve() != installed_setup.resolve():
-        save(installed_setup, source_setup.read_bytes())
-    drop_key(stale_key)
-    save_json(CONFIG, config)
-    for bot in config["bots"].values():
-        if expand(bot["secretFile"]).exists():
-            os.chmod(bot["secretFile"], 0o600)
-
-    if auto:
-        PLIST.parent.mkdir(parents=True, exist_ok=True)
-        save(PLIST, make_plist(config))
-        manifest["launchAgent"] = True
-    elif manifest.get("launchAgent"):
-        if PLIST.exists():
-            PLIST.unlink()
-        manifest["launchAgent"] = False
-    save_json(MANIFEST, manifest)
-
-    start()
+    if not moving:
+        write_install(config, auto, stale_key)
+    else:
+        was_running = bool(processes(OLD_DIR))
+        try:
+            begin_move(config)
+            write_install(config, auto, stale_key)
+        except BaseException:  # including Ctrl-C
+            print("The move failed. Going back to the installation in %s." % OLD_DIR, file=sys.stderr)
+            stop()
+            set_login_item(False, config)
+            shutil.rmtree(str(DIR), ignore_errors=True)
+            if was_running:
+                run_in(OLD_DIR, "start")
+            raise
+    if moving or manifest.get("cleaningUp"):
+        finish_move(config)
+    install_command()
     if before and "bots" not in before:
         print('Your existing webhook is now the bot "default". It is the fallback, so it still receives every event.')
         print("After you add bots, you can turn that off with: " + command("clear-fallback"))
@@ -739,7 +858,7 @@ def status():
     if config:
         print("Machine: %s" % (config.get("machine") or socket.gethostname()))
         list_bots(config)
-    print("Start at login: %s" % ("enabled" if load(MANIFEST, {}).get("launchAgent") and PLIST.exists() else "disabled"))
+    show_autostart()
     log = expand(config.get("logFile", str(DIR / "watch.log")))
     if log.exists():
         lines = log.read_text(errors="replace").splitlines()[-5:]
@@ -748,13 +867,33 @@ def status():
             for line in lines:
                 print("  " + line)
 
+def show_autostart():
+    print("Start at login: " + ("on, and macOS restarts the watcher if it crashes" if login_items() else "off"))
+
+def autostart():
+    config = require_config()
+    if args.bot in ("on", "off"):
+        if not MAC:
+            fail("Start at login is supported only on macOS.")
+        on = args.bot == "on"
+        restart = on or bool(processes())
+        done = launch_loaded(LABEL) and processes() if on else not login_items()
+        if not done:
+            stop()
+            set_login_item(on, config)
+            if restart:
+                start()
+    elif args.bot not in (None, "status"):
+        fail("Use autostart on, autostart off or autostart status.")
+    show_autostart()
+
 def uninstall():
     manifest = load(MANIFEST)
     if manifest is None:
         print("No grok-bot-wake installation was found in %s." % DIR)
         return
     config = migrate(load(CONFIG, {}))
-    bots = config["bots"].values() if config else [new_bot("default")]
+    bots = list(config["bots"].values()) if config else [new_bot("default")]
     secrets = [p for p in (expand(bot["secretFile"]) for bot in bots) if p.exists()]
     delete_keys = False
     if secrets:
@@ -764,11 +903,16 @@ def uninstall():
             delete_keys = yes("Also delete the saved webhook key%s?" % ("s" if len(secrets) > 1 else ""), False)
 
     stop()
-    if manifest.get("launchAgent") and PLIST.exists():
-        PLIST.unlink()
+    set_login_item(False, config)
+    if manifest.get("command") and is_our_link(manifest["command"]):
+        os.unlink(manifest["command"])
     if delete_keys:
         for secret in secrets:
             secret.unlink()
+    for bot in bots:
+        note, digest = url_note(bot)
+        if expand(bot["secretFile"]) in secrets and not delete_keys and note.parent == DIR:
+            save(note, digest)
     for item in manifest.get("files", []):
         p = Path(item)
         try:
@@ -805,6 +949,7 @@ actions = {
     "set-key": set_key,
     "test": run_test,
     "start": start,
+    "autostart": autostart,
     "stop": stop_command,
     "status": status,
     "uninstall": uninstall,

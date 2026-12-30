@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""t3-wake: watch every T3 project and POST run-ended / needs-input events to the bot that owns it."""
+"""grok-bot-wake: watch every T3 project and POST run-ended / needs-input events to the bot that owns it."""
 import fcntl, json, os, re, signal, socket, sqlite3, subprocess, sys, time
 import urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -300,7 +300,7 @@ class Watcher:
             method="POST", headers={
                 "Content-Type": "application/json",
                 "Authorization": "Bearer " + secret,
-                "User-Agent": "t3-wake",
+                "User-Agent": "grok-bot-wake",
             })
         t0 = time.monotonic()
         try:
@@ -318,12 +318,12 @@ class Watcher:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             print("Another watcher is already running.", file=sys.stderr)
-            sys.exit(1)
+            sys.exit(0)  # launchd restarts failures, and trying again would not help here or below
         try:
             self.load_routes()
         except Exception as e:
             self.log("watcher not started, config error: %s: %s" % (type(e).__name__, e))
-            sys.exit(1)
+            sys.exit(0)
         (lock_dir / "watch.pid").write_text(str(os.getpid()) + "\n")
         self.log("watcher started pid %d, all projects, poll every %.1fs" % (os.getpid(), self.interval))
         pool = ThreadPoolExecutor(max_workers=8)

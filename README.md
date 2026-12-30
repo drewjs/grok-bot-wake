@@ -2,13 +2,13 @@
 
 Wakes the right Grok Bot when a T3 Code thread on your Mac finishes, fails, or needs an answer.
 
-For example, a T3 Code thread in your `acme/website` project stops to ask a question. The Grok Bot that owns `acme/website` is woken and tells you something like:
+For example, a thread in your `acme/website` project stops to ask a question. The Grok Bot that owns `acme/website` is woken and tells you something like:
 
 > "Fix the signup form" in acme/website needs your input on studio-mac.
 
 Your other bots are not woken.
 
-macOS only. It is not tested on other systems.
+[T3 Code](https://github.com/pingdotgg/t3code) on macOS is the only supported client for now. Others, such as Claude, are planned. Claude threads inside T3 Code already work.
 
 ## Quick start
 
@@ -16,12 +16,13 @@ Paste this to a coding agent that can run commands on the Mac where T3 Code runs
 
 > Read AGENTS.md in https://github.com/drewjs/grok-bot-wake and set it up for me.
 
-The agent does the installing. It will ask you to do these parts yourself:
+The agent asks a few questions, such as which bot owns which repo, and does the rest. You only do these three things:
 
-1. Say which repos each Grok Bot owns.
-2. Paste a message into each Grok Bot, so the bot creates its webhook routine.
-3. Copy each routine's webhook URL and give it to the agent.
-4. Run one command in Terminal for each bot, and paste that bot's key into a hidden prompt. Never paste a key into a chat.
+1. Paste a message from the agent into each Grok Bot, so the bot creates its webhook routine.
+2. Copy each routine's webhook URL and give it to the agent.
+3. Type each bot's key into a hidden prompt in Terminal. Never paste a key into a chat.
+
+At the end, each bot gets a test message, and the agent tells you which repo wakes which bot.
 
 ## How it works
 
@@ -40,9 +41,7 @@ flowchart LR
     watcher -.->|"no match"| nobody["Nobody: skipped and logged"]
 ```
 
-A small background watcher checks the status of your T3 Code threads. When a thread ends or needs input, the watcher finds the repo of its T3 project. It then sends a short notification to the webhook of the one bot that owns that repo. It works from T3's own thread status, so it is not tied to one coding provider.
-
-Claude, on desktop or in the cloud, is not available as a direct source yet. Claude threads inside T3 Code work.
+A small background watcher checks the status of your T3 Code threads. When a thread ends or needs input, it sends a short notification to the webhook of the one bot that owns that project's repo.
 
 ## Several bots
 
@@ -58,20 +57,18 @@ An event goes to at most one bot. The first rule that fits wins:
 
 1. The bot that owns the project's repo.
 2. If the project has no git remote, the bot that lists its exact T3 project name.
-3. The fallback bot, if you chose one. New setups have none. It also gets scratch threads.
+3. The fallback bot, if you chose one. It also gets scratch threads.
 4. Nobody. The event is skipped and logged.
 
 To add another bot later, paste this to your agent:
 
 > Read AGENTS.md in https://github.com/drewjs/grok-bot-wake and add another Grok Bot to my setup. It owns acme/api.
 
-See [how repos are matched](AGENTS.md#how-repos-are-matched) for forks, worktrees, and folders with several repos.
-
 ## Requirements
 
 - macOS, with Git and Python 3.9 or newer
-- [T3 Code](https://github.com/pingdotgg/t3code) running on the same Mac, with a provider signed in and the `t3` command installed
-- One or more Grok Bots of your own that can have a webhook routine. The Grok Bot app does not need to be on the same Mac.
+- T3 Code on the same Mac, with a provider signed in and the `t3` command installed
+- One or more Grok Bots of your own that can have a webhook routine. The Grok Bot app can be on another device.
 
 ## Privacy and security
 
@@ -92,54 +89,53 @@ This is everything a notification contains:
 - Messages, prompts, code, and file contents are never sent. Titles and names can still show what you are working on.
 - The machine name is your Mac's hostname unless you choose another. Choose one if the hostname contains your name.
 - Each bot has its own webhook URL and key. A key is only sent to its own bot's URL.
-- Keys are typed into a hidden prompt and stored in `~/.t3-wake`, one file per bot, readable only by your user account. They are never printed or logged.
+- Keys are stored in `~/.grok-bot-wake`, readable only by your user account. They are never printed or logged.
 - T3's local database is opened read-only, to read project IDs, names, and folders.
 
 ## Limits
 
-- The Mac must be awake and online, with T3 Code and the watcher running.
-- The watcher does not start again after a restart unless you turn on start at login. Start at login has not been verified yet.
-- Events that happen while the watcher is stopped are missed. Failed deliveries are not retried.
+- The Mac must be awake and online, with T3 Code and the watcher running. Events that happen while the watcher is stopped are missed, and failed deliveries are not retried.
+- Start at login is off unless you turn it on. It is tested with macOS's launchd, but not yet through a real log-out or restart.
 - Needs-input is confirmed with one real provider: Claude asking a question on macOS, using the earlier single-bot version. Approval requests are not confirmed.
 - Routing to several bots is tested with local fake webhooks, but not yet with real Grok Bots.
 - A T3 Code update could change its database. The watcher then logs the problem and sends nothing until it is updated.
 
 ## Commands
 
-Run these as `python3 ~/.t3-wake/setup.py COMMAND`:
+Your agent can run all of these for you.
 
 | Command | What it does |
 | --- | --- |
-| `status` | Shows whether the watcher is running, your bots, and the latest log lines |
-| `routes` | Dry run: shows which bot each T3 project would wake, and sends nothing |
-| `bots` | Lists bots, repos, webhook URLs, and whether a key is saved |
-| `add-bot NAME --webhook URL --repo OWNER/NAME` | Adds a bot |
-| `update-bot NAME` | Changes a bot, with `--repo`, `--remove-repo`, `--project`, `--remove-project`, or `--webhook` |
-| `remove-bot NAME` | Removes a bot and its key |
-| `set-key NAME` | Saves or replaces a bot's key |
-| `test NAME` | Sends a test notification to one bot |
-| `set-fallback NAME`, `clear-fallback` | Chooses or clears the bot for unmatched events |
-| `start`, `stop` | Starts or stops the watcher |
+| `grok-bot-wake status` | Shows whether the watcher is running, your bots, and the latest log lines |
+| `grok-bot-wake routes` | Dry run: shows which bot each T3 project would wake, and sends nothing |
+| `grok-bot-wake test NAME` | Sends a test notification to one bot |
+| `grok-bot-wake set-key NAME` | Saves or replaces a bot's key |
+| `grok-bot-wake start`, `stop` | Starts or stops the watcher |
+| `grok-bot-wake autostart on`, `off` | Turns start at login on or off |
 
-[AGENTS.md](AGENTS.md) has the full steps, including [a second Mac](AGENTS.md#set-up-another-mac), [upgrades](AGENTS.md#upgrade), and [troubleshooting](AGENTS.md#troubleshooting).
+If the command is not found, see [step 4 of the setup](AGENTS.md#4-install-with-the-first-bot). For changing bots, a second Mac, upgrades, and troubleshooting, see [AGENTS.md](AGENTS.md#choose-a-task).
 
 ## Uninstall
 
 ```sh
-python3 ~/.t3-wake/setup.py uninstall
+grok-bot-wake uninstall
 ```
 
 This stops the watcher, removes its files, and asks whether to delete the saved keys. The routines in your Grok Bots stay until you delete them there.
 
 ## Development
 
-The code is standard-library Python: [`t3/watch.py`](t3/watch.py) is the watcher and [`t3/setup.py`](t3/setup.py) installs and manages it. The tests use temporary folders, a fake T3 installation, and local webhooks:
+The code is standard-library Python: [`t3/watch.py`](t3/watch.py) is the watcher and [`t3/setup.py`](t3/setup.py) installs and manages it. The tests use temporary folders, a fake T3 installation, and local webhooks. They can run at the same time:
 
 ```sh
 python3 -B t3/tests/test_routes.py
 python3 -B t3/tests/test_setup.py
 python3 -B t3/tests/test_bots.py
+python3 -B t3/tests/test_move.py
+python3 -B t3/tests/test_autostart.py
 ```
+
+`test_autostart.py` briefly adds login items with temporary names to launchd, and removes them.
 
 ## License
 

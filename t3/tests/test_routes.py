@@ -41,7 +41,7 @@ assert "does not exist" in raises(ValueError, watch.read_routes, config(fallback
 assert "install" in raises(ValueError, watch.read_routes, {"webhookUrl": "https://example.com"})
 print("PASS unclear setups are rejected")
 
-with tempfile.TemporaryDirectory(prefix="t3-wake-test-") as tmp:
+with tempfile.TemporaryDirectory(prefix="grok-bot-wake-test-") as tmp:
     tmp = Path(tmp).resolve()
     os.environ.update(HOME=str(tmp), GIT_CONFIG_NOSYSTEM="1", GIT_DIR=str(tmp / "misleading"))
     clean = {k: v for k, v in os.environ.items() if k != "GIT_DIR"}

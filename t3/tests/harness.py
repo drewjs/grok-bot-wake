@@ -37,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 url = "http://127.0.0.1:%d" % server.server_port
-tmp = Path(tempfile.mkdtemp(prefix="t3-wake-test-")).resolve()
+tmp = Path(tempfile.mkdtemp(prefix="grok-bot-wake-test-")).resolve()
 home = tmp / "home"
 userdata = home / ".t3" / "userdata"
 database = userdata / "statev2.sqlite"

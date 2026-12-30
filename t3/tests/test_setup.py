@@ -94,7 +94,7 @@ try:
     terminal("uninstall", answers=[("Also delete the saved webhook key?", "")])
     assert not watchers()
     assert outside.read_text() == "keep-outside"
-    assert sorted(p.name for p in dest.iterdir()) == ["secret", "unrelated.txt"]
+    assert sorted(p.name for p in dest.iterdir()) == ["secret", "secret.url", "unrelated.txt"]
     (dest / "unrelated.txt").unlink()
     cli("install", "--webhook", url + "/hook", "--machine", "test-machine")
     cli("uninstall", "--delete-key")
@@ -104,11 +104,37 @@ try:
     cli("install", "--webhook", url + "/hook")
     terminal("set-key", answers=[("Paste the webhook key", GOOD)])
     cli("uninstall")
-    assert [p.name for p in dest.iterdir()] == ["secret"]
-    cli("install", "--webhook", url + "/hook")
+    assert sorted(p.name for p in dest.iterdir()) == ["secret", "secret.url"]
+    assert GOOD not in (dest / "secret.url").read_text() and url not in (dest / "secret.url").read_text()
+    assert "Webhook accepted" in cli("install", "--webhook", url + "/hook")
+    assert not (dest / "secret.url").exists()
     terminal("uninstall", answers=[("Also delete the saved webhook key?", "y")])
     assert not dest.exists() and not watchers()
     print("PASS uninstall removed owned files and respected key choices")
+
+    # Kept keys come back only for the webhook they were saved for, also for bots added later.
+    count = len(requests)
+    for hook, reused in (("/hook", True), ("/website", False)):
+        cli("install", "--webhook", url + "/hook")
+        terminal("set-key", answers=[("Paste the webhook key", GOOD)])
+        cli("add-bot", "api", "--webhook", url + "/api")
+        terminal("set-key", "api", answers=[("Paste the webhook key", KEYS["/api"])])
+        cli("uninstall", "--keep-key")
+        out = cli("install", "--webhook", url + hook)
+        assert ("Webhook accepted" in out) == reused and ("Deleted the webhook key" in out) != reused, out
+        assert (dest / "secret").exists() == reused
+        out = cli("add-bot", "api", "--webhook", url + ("/api" if reused else "/website"))
+        assert ("It uses the key kept" in out) == reused and (dest / "secret-api").exists() == reused, out
+        cli("uninstall", "--delete-key")
+        assert not dest.exists()
+    (dest).mkdir()
+    (dest / "secret").write_text(GOOD)  # kept by a version that did not record the webhook
+    cli("install", "--webhook", url + "/hook")
+    assert not (dest / "secret").exists()
+    cli("uninstall")
+    assert not dest.exists()
+    assert not any(path == "/website" for path, _, _ in requests[count:])
+    print("PASS kept keys were reused only for the same webhook")
 
     terminal("install", "--webhook", url + "/hook", answers=[
         ("Machine name:", "interactive-machine"),

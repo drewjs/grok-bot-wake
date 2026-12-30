@@ -1,5 +1,4 @@
-secret
-secret.*
+secret*
 config.json
 config.json.tmp
 installed.json
@@ -8,6 +7,7 @@ installed.json
 *.pid
 *.lock
 *.tmp
+.grok-bot-wake/
 .t3-wake/
 __pycache__/
 *.py[cod]
