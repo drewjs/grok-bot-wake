@@ -1,0 +1,14 @@
+secret
+secret.*
+config.json
+config.json.tmp
+installed.json
+*.log
+*.out
+*.pid
+*.lock
+*.tmp
+.t3-wake/
+__pycache__/
+*.py[cod]
+.DS_Store
