@@ -377,7 +377,6 @@ def command(action):
 
 def set_key():
     config = require_config()
-    # This command must be run by the owner in a terminal.
     secret = expand(config["secretFile"])
     if secret.is_file() and secret.read_text().strip():
         if yes("Keep the existing webhook key?", True):
