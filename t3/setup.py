@@ -18,6 +18,12 @@ from urllib.parse import urlparse
 if sys.platform not in ("darwin", "linux"):
     sys.exit("Error: this tool supports macOS.")
 
+sys.dont_write_bytecode = True  # keep __pycache__ out of the installation folder
+try:
+    import watch
+except ImportError:
+    sys.exit("Error: setup.py and watch.py must be in the same folder. Nothing was changed.")
+
 SOURCE = Path(__file__).resolve().parent
 
 MAC = sys.platform == "darwin"
@@ -26,12 +32,20 @@ parser = argparse.ArgumentParser(
     prog="python3 setup.py",
     description="Install or manage grok-bot-wake for T3 Code. With no command, install or upgrade.")
 parser.add_argument("action", nargs="?", default="install",
-    choices=["install", "check", "set-key", "test", "status", "stop", "start", "uninstall", "plist"])
+    choices=["install", "check", "bots", "add-bot", "update-bot", "remove-bot", "set-fallback", "clear-fallback",
+             "routes", "set-key", "test", "status", "stop", "start", "uninstall", "plist"])
+parser.add_argument("bot", nargs="?", help="bot name, for install, set-key, test and the bot commands")
 default_install = str(SOURCE) if (SOURCE / "installed.json").exists() else "~/.t3-wake"
 parser.add_argument("--dir", default=default_install, help="installation folder (default: ~/.t3-wake)")
 parser.add_argument("--t3", help="path to the T3 Code command")
 parser.add_argument("--t3-home", help="T3 Code data folder (default: ~/.t3)")
-parser.add_argument("--webhook", help="URL of your own webhook-triggered Grok Bot routine")
+parser.add_argument("--webhook", help="URL of the bot's own webhook-triggered Grok Bot routine")
+parser.add_argument("--repo", action="append", default=[], help="repo this bot owns, as owner/name (repeatable)")
+parser.add_argument("--project", action="append", default=[],
+                    help="T3 project name this bot owns, for a project with no git remote (repeatable)")
+parser.add_argument("--remove-repo", action="append", default=[], help="with update-bot: repo to take away (repeatable)")
+parser.add_argument("--remove-project", action="append", default=[],
+                    help="with update-bot: project name to take away (repeatable)")
 parser.add_argument("--machine", help="machine name included in notifications (default: hostname)")
 parser.add_argument("--non-interactive", action="store_true", help="never prompt; configure the key separately with set-key")
 login = parser.add_mutually_exclusive_group()
@@ -41,7 +55,16 @@ parser.set_defaults(autostart=None)
 removal = parser.add_mutually_exclusive_group()
 removal.add_argument("--delete-key", action="store_true", help="also delete the saved key during uninstall")
 removal.add_argument("--keep-key", action="store_true", help="keep the saved key during uninstall")
-args = parser.parse_args(sys.argv[1:])
+args = parser.parse_intermixed_args(sys.argv[1:])  # Python 3.9 needs this for "add-bot --dir X name"
+# Refuse options that the chosen command would otherwise ignore.
+if args.bot and args.action not in ("install", "add-bot", "update-bot", "remove-bot", "set-fallback", "set-key", "test"):
+    parser.error("%s does not take a bot name" % args.action)
+if not args.bot and args.action in ("add-bot", "update-bot", "remove-bot", "set-fallback"):
+    parser.error("%s needs a bot name" % args.action)
+if (args.webhook or args.repo or args.project) and args.action not in ("install", "add-bot", "update-bot"):
+    parser.error("%s does not take --webhook, --repo or --project" % args.action)
+if (args.remove_repo or args.remove_project) and args.action != "update-bot":
+    parser.error("%s does not take --remove-repo or --remove-project" % args.action)
 
 def has_terminal():
     try:
@@ -125,8 +148,8 @@ def yes(question, default=False):
 def valid_key(key):
     return bool(re.fullmatch(r"[A-Za-z0-9._~+/=-]{20,512}", key))
 
-def key_prompt():
-    print('Open your "grok-bot-wake" routine in Grok Bot and copy its Webhook key.')
+def key_prompt(name):
+    print('In Grok Bot, open the "grok-bot-wake" routine of the bot you named "%s" here and copy its Webhook key.' % name)
     for attempt in range(3):
         r, w = terminal()
         with r, w:
@@ -307,21 +330,20 @@ def preflight(old):
     except (OSError, ValueError, urllib.error.URLError):
         errors.append("T3 Code server is not reachable at %s. Open T3 Code and run this again." % origin)
 
-    db = t3_home / "userdata" / "statev2.sqlite"
-    if not db.exists():
-        db = t3_home / "userdata" / "state.sqlite"
-    if not db.is_file():
-        errors.append("T3 Code database was not found in %s. Open T3 Code once, or pass --t3-home /path/to/.t3." % (t3_home / "userdata"))
+    userdata = t3_home / "userdata"
+    if not (userdata / "statev2.sqlite").is_file() and not (userdata / "state.sqlite").is_file():
+        errors.append("T3 Code database was not found in %s. Open T3 Code once, or pass --t3-home /path/to/.t3." % userdata)
     else:
         try:
-            conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
-            try:
-                count = conn.execute("SELECT count(*) FROM projection_projects WHERE deleted_at IS NULL").fetchone()[0]
-            finally:
-                conn.close()
-            print("OK: T3 database %s (%d projects)" % (db, count))
+            print("OK: T3 database (%d projects)" % len(watch.read_projects(t3_home)))
+        except watch.FormatError as e:
+            errors.append(str(e))
         except sqlite3.Error:
-            errors.append("Could not read the project list from T3 database %s." % db)
+            errors.append("Could not read the project list from the T3 database in %s." % userdata)
+
+    git = quiet(["git", "--version"])
+    if git is None or git.returncode != 0:
+        print("Warning: git does not work here, so events cannot be routed by repo. Install the Xcode command line tools.")
 
     if DIR.exists() and not DIR.is_dir():
         errors.append("%s exists and is not a folder." % DIR)
@@ -333,23 +355,21 @@ def preflight(old):
         fail("Required checks failed. Nothing was changed.")
     return t3, t3_home, path
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a, **kw):
-        return None
-
-def test_webhook(config):
+def test_webhook(config, name):
+    bot = config["bots"][name]
+    print("Testing bot %s." % name)
     payload = {
         "status": "test",
         "title": "Install check",
         "machine": config["machine"],
         "eventTime": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
     }
-    key = expand(config["secretFile"]).read_text().strip()
-    req = urllib.request.Request(config["webhookUrl"], data=json.dumps(payload).encode(), method="POST",
+    key = expand(bot["secretFile"]).read_text().strip()
+    req = urllib.request.Request(bot["webhookUrl"], data=json.dumps(payload).encode(), method="POST",
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + key,
                  "User-Agent": "t3-wake"})
     try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as r:
+        with urllib.request.build_opener(watch.NoRedirect()).open(req, timeout=15) as r:
             code = r.status
     except urllib.error.HTTPError as e:
         code = e.code
@@ -365,8 +385,22 @@ def test_webhook(config):
         print("Webhook returned an unexpected response (HTTP %d). The watcher is still installed." % code)
     return False
 
+def migrate(config):
+    """Turn the single webhook of an older installation into one bot that receives everything."""
+    if not config or "bots" in config:
+        return config
+    config = dict(config)
+    config["bots"] = {"default": {
+        "webhookUrl": config.pop("webhookUrl", None),
+        "secretFile": config.pop("secretFile", str(DIR / "secret")),
+        "repos": [],
+        "projects": [],
+    }}
+    config["fallback"] = "default"
+    return config
+
 def require_config():
-    config = load(CONFIG)
+    config = migrate(load(CONFIG))
     if not config:
         fail("grok-bot-wake is not installed in %s." % DIR)
     return config
@@ -375,25 +409,185 @@ def command(action):
     return "python3 %s %s --dir %s" % (
         shlex.quote(str(DIR / "setup.py")), action, shlex.quote(str(DIR)))
 
+def routes_of(config):
+    try:
+        return watch.read_routes(config)
+    except (KeyError, TypeError, ValueError) as e:
+        fail("%s Nothing was changed." % e)
+
+def is_key(path):
+    return path.name == "secret" or path.name.startswith("secret-")
+
+def has_key(bot):
+    secret = expand(bot["secretFile"])
+    return secret.is_file() and bool(secret.read_text().strip())
+
+def choose_bot(config):
+    """Return the named bot, or the only one."""
+    names = list(config["bots"])
+    name = args.bot or (names[0] if len(names) == 1 else None)
+    if name is None:
+        fail("Name one bot: %s." % (", ".join(names) or "none yet, add one with add-bot"))
+    if name not in names:
+        fail("There is no bot named %s. Bots: %s." % (name, ", ".join(names) or "none"))
+    return name
+
 def set_key():
     config = require_config()
-    secret = expand(config["secretFile"])
-    if secret.is_file() and secret.read_text().strip():
+    save_key(config, choose_bot(config))
+
+def save_key(config, name):
+    bot = config["bots"][name]
+    secret = expand(bot["secretFile"])
+    if has_key(bot):
         if yes("Keep the existing webhook key?", True):
             os.chmod(str(secret), 0o600)
             print("Existing key kept.")
             return
-    key = key_prompt()
+    key = key_prompt(name)
     save(secret, key + "\n")
-    print("Webhook key saved with permissions 600.")
+    print("Webhook key for %s saved with permissions 600." % name)
 
 def run_test():
     config = require_config()
-    secret = expand(config["secretFile"])
-    if not secret.is_file() or not secret.read_text().strip():
-        fail("No webhook key saved. The owner needs to run: " + command("set-key"))
-    if not test_webhook(config):
+    name = choose_bot(config)
+    if not has_key(config["bots"][name]):
+        fail("No webhook key saved for %s. The owner needs to run: %s" % (name, command("set-key " + name)))
+    if not test_webhook(config, name):
         sys.exit(2)
+
+def new_bot(name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
+        fail("Bot names use 1 to 40 lower-case letters, digits and hyphens. Nothing was changed.")
+    secret = DIR / ("secret" if name == "default" else "secret-" + name)
+    return {"webhookUrl": None, "secretFile": str(secret), "repos": [], "projects": []}
+
+def apply_routes(bot):
+    """Add and remove the repos and projects given on the command line."""
+    try:
+        for field, add, remove in (
+                ("repos", map(watch.parse_repo, args.repo), map(watch.parse_repo, args.remove_repo)),
+                ("projects", args.project, args.remove_project)):
+            values = set(bot[field]) | set(add)
+            for value in remove:
+                if value not in values:
+                    raise ValueError("The bot does not own %s." % value)
+                values.remove(value)
+            bot[field] = sorted(values)
+    except ValueError as e:
+        fail("%s Nothing was changed." % e)
+
+def drop_key(path):
+    """Delete a key whose webhook changed, so it is never sent to another URL."""
+    if path and expand(path).exists():
+        expand(path).unlink()
+        print("Deleted the webhook key saved for the old webhook.")
+
+def save_bots(config, stale_key=None):
+    routes_of(config)
+    drop_key(stale_key)
+    save_json(CONFIG, config)
+    if processes():
+        print("The running watcher picks this up within a few seconds.")
+
+def config_to_change():
+    if "bots" not in load(CONFIG, {"bots": {}}):
+        fail("This installation is from an older version. Run install to upgrade it first.")
+    return require_config()
+
+def add_bot():
+    config = config_to_change()
+    name = args.bot
+    if name in config["bots"]:
+        fail("There is already a bot named %s. Use update-bot to change it." % name)
+    bot = new_bot(name)
+    if not args.webhook:
+        fail("Provide the bot's own webhook URL with --webhook URL. Nothing was changed.")
+    validate_webhook(args.webhook)
+    bot["webhookUrl"] = args.webhook
+    apply_routes(bot)
+    config["bots"][name] = bot
+    # A key left by an earlier bot of this name must not go to the new URL.
+    save_bots(config, stale_key=bot["secretFile"])
+    print("Added bot %s." % name)
+    if not bot["repos"] and not bot["projects"]:
+        print("It owns nothing yet. Add a repo with: " + command("update-bot %s --repo owner/name" % name))
+    print("The owner must now save its webhook key in their own terminal:")
+    print("  " + command("set-key " + name))
+
+def update_bot():
+    config = config_to_change()
+    name = choose_bot(config)
+    bot = config["bots"][name]
+    if not (args.webhook or args.repo or args.project or args.remove_repo or args.remove_project):
+        fail("Say what to change with --webhook, --repo, --project, --remove-repo or --remove-project.")
+    apply_routes(bot)
+    stale_key = None
+    if args.webhook and args.webhook != bot["webhookUrl"]:
+        validate_webhook(args.webhook)
+        bot["webhookUrl"] = args.webhook
+        stale_key = bot["secretFile"]
+    save_bots(config, stale_key)
+    print("Updated bot %s." % name)
+    if stale_key:
+        print("The owner must now save the key of the new webhook in their own terminal:")
+        print("  " + command("set-key " + name))
+
+def remove_bot():
+    config = config_to_change()
+    name = choose_bot(config)
+    bot = config["bots"].pop(name)
+    if config.get("fallback") == name:
+        config["fallback"] = None
+        print("%s was the fallback. Unmatched events are now skipped." % name)
+    save_bots(config, stale_key=bot["secretFile"])
+    print("Removed bot %s." % name)
+
+def set_fallback():
+    config = config_to_change()
+    config["fallback"] = choose_bot(config)
+    save_bots(config)
+    print("Events that match no bot now go to %s." % config["fallback"])
+
+def clear_fallback():
+    config = config_to_change()
+    config["fallback"] = None
+    save_bots(config)
+    print("Events that match no bot are now skipped.")
+
+def list_bots(config=None):
+    config = config or require_config()
+    for name, bot in config["bots"].items():
+        print("Bot %s%s" % (name, " (fallback)" if config.get("fallback") == name else ""))
+        print("  Webhook: %s" % bot["webhookUrl"])
+        print("  Webhook key: %s" % ("saved" if expand(bot["secretFile"]).is_file() else "missing"))
+        print("  Repos: %s" % (", ".join(bot["repos"]) or "none"))
+        if bot["projects"]:
+            print("  Projects without a remote: %s" % ", ".join(bot["projects"]))
+    if not config["bots"]:
+        print("No bots yet. Add one with add-bot.")
+    if not config.get("fallback"):
+        print("Fallback: off, so events that match no bot are skipped.")
+
+def show_routes():
+    config = require_config()
+    routes = routes_of(config)
+    try:
+        projects = watch.read_projects(expand(args.t3_home or config["t3Home"]))
+    except (sqlite3.Error, watch.FormatError) as e:
+        fail("Could not read T3's projects: %s" % e)
+    print("Dry run. Nothing is sent.")
+    unused = {claim for bot in routes[0].values() for claim in bot["repos"] | bot["projects"]}
+    for title, folder in sorted(projects.values(), key=lambda p: p[0].lower()):
+        try:
+            name, repo, reason = watch.route(routes, title, folder)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+            print("  %s -> nobody until this is fixed: %s" % (title, e))
+            continue
+        unused.discard(repo or title)
+        print("  %s [%s] -> %s (%s)" % (title, repo or "no git remote", name or "nobody", reason))
+    for claim in sorted(unused):
+        print("Note: %s matches no T3 project on this Mac. Names only match projects with no git remote." % claim)
 
 def validate_webhook(value):
     parsed = urlparse(value)
@@ -404,27 +598,43 @@ def validate_webhook(value):
         fail("Webhook URL must not contain a username or password.")
 
 def install():
-    if DIR.is_dir() and any(p.name != "secret" for p in DIR.iterdir()) and not WATCH.exists() and not MANIFEST.exists():
+    if DIR.is_dir() and any(not is_key(p) for p in DIR.iterdir()) and not WATCH.exists() and not MANIFEST.exists():
         fail("%s is not empty and does not look like a grok-bot-wake installation. Choose another folder." % DIR)
-    old = load(CONFIG, {})
+    before = load(CONFIG, {})
+    old = migrate(before)
     manifest = load(MANIFEST, {})
-    webhook = args.webhook or old.get("webhookUrl")
-    if not webhook and INTERACTIVE:
-        webhook = ask("Webhook URL of your grok-bot-wake routine in Grok Bot:")
-    if not webhook:
-        fail("Provide your own webhook URL with --webhook URL. Nothing was changed.")
-    validate_webhook(webhook)
+    config = dict(old)
+    stale_key = None
+    if old:
+        if args.bot or args.repo or args.project:
+            fail("grok-bot-wake is already installed. Use add-bot or update-bot to change bots. Nothing was changed.")
+        if args.webhook:
+            if len(old["bots"]) != 1:
+                fail("There are several bots. Use update-bot NAME --webhook URL. Nothing was changed.")
+            bot = old["bots"][choose_bot(old)]
+            if args.webhook != bot["webhookUrl"]:
+                bot["webhookUrl"] = args.webhook
+                stale_key = bot["secretFile"]
+    else:
+        name = args.bot or "default"
+        bot = new_bot(name)
+        bot["webhookUrl"] = args.webhook
+        if not args.webhook and INTERACTIVE:
+            bot["webhookUrl"] = ask("Webhook URL of your grok-bot-wake routine in Grok Bot:")
+        if not bot["webhookUrl"]:
+            fail("Provide your own webhook URL with --webhook URL. Nothing was changed.")
+        apply_routes(bot)
+        config["bots"] = {name: bot}
+        config["fallback"] = None
+    for bot in config["bots"].values():
+        validate_webhook(bot["webhookUrl"] or "")
+    routes_of(config)
     t3, t3_home, path = preflight(old)
     source_watch = SOURCE / "watch.py"
     source_setup = SOURCE / "setup.py"
-    if not source_watch.is_file() or not source_setup.is_file():
-        fail("setup.py and watch.py must be in the same folder. Nothing was changed.")
 
-    config = dict(old)
-    config["webhookUrl"] = webhook
     config["t3Home"] = str(t3_home)
     config["t3Command"] = t3
-    config.setdefault("secretFile", str(DIR / "secret"))
     config.setdefault("logFile", str(DIR / "watch.log"))
     config.setdefault("pollSeconds", 2)
     config.setdefault("commandTimeoutSeconds", 15)
@@ -455,7 +665,7 @@ def install():
         fail("%s already exists and wasn't created by this setup script. Nothing was changed." % PLIST)
 
     stop()
-    created_dir = not DIR.exists() or all(p.name == "secret" for p in DIR.iterdir())
+    created_dir = not DIR.exists() or all(is_key(p) for p in DIR.iterdir())
     DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     legacy = WATCH.exists() and not manifest
     owned = set(manifest.get("files", []))
@@ -480,10 +690,11 @@ def install():
         save(WATCH, source_watch.read_bytes())
     if source_setup.resolve() != installed_setup.resolve():
         save(installed_setup, source_setup.read_bytes())
+    drop_key(stale_key)
     save_json(CONFIG, config)
-    secret = expand(config["secretFile"])
-    if secret.exists():
-        os.chmod(str(secret), 0o600)
+    for bot in config["bots"].values():
+        if expand(bot["secretFile"]).exists():
+            os.chmod(bot["secretFile"], 0o600)
 
     if auto:
         PLIST.parent.mkdir(parents=True, exist_ok=True)
@@ -496,16 +707,24 @@ def install():
     save_json(MANIFEST, manifest)
 
     start()
-    if not secret.is_file() or not secret.read_text().strip():
-        if INTERACTIVE:
-            set_key()
+    if before and "bots" not in before:
+        print('Your existing webhook is now the bot "default". It is the fallback, so it still receives every event.')
+        print("After you add bots, you can turn that off with: " + command("clear-fallback"))
+    elif not config["fallback"] and not any(bot["repos"] or bot["projects"] for bot in config["bots"].values()):
+        print("No bot owns anything yet, so nothing will be sent. Add a repo with update-bot, or choose a fallback with set-fallback.")
+    failed = False
+    for name, bot in config["bots"].items():
+        if not has_key(bot) and INTERACTIVE:
+            save_key(config, name)
+        if has_key(bot):
+            failed = not test_webhook(config, name) or failed
         else:
-            print("grok-bot-wake is installed. The owner must now save the webhook key in their own terminal:")
-            print("  " + command("set-key"))
+            print("The owner must now save the webhook key for %s in their own terminal:" % name)
+            print("  " + command("set-key " + name))
             print("Then send a test notification:")
-            print("  " + command("test"))
-            return
-    run_test()
+            print("  " + command("test " + name))
+    if failed:
+        sys.exit(2)
     print("Check the watcher anytime with: " + command("status"))
 
 def status():
@@ -516,10 +735,10 @@ def status():
         print("Watcher is running: %s" % ", ".join("pid %d" % p for p in pids))
     else:
         print("Watcher is stopped.")
-    config = load(CONFIG, {})
+    config = migrate(load(CONFIG, {}))
     if config:
         print("Machine: %s" % (config.get("machine") or socket.gethostname()))
-        print("Webhook key: %s" % ("saved" if expand(config.get("secretFile", str(DIR / "secret"))).is_file() else "missing"))
+        list_bots(config)
     print("Start at login: %s" % ("enabled" if load(MANIFEST, {}).get("launchAgent") and PLIST.exists() else "disabled"))
     log = expand(config.get("logFile", str(DIR / "watch.log")))
     if log.exists():
@@ -534,28 +753,29 @@ def uninstall():
     if manifest is None:
         print("No grok-bot-wake installation was found in %s." % DIR)
         return
-    config = load(CONFIG, {})
-    secret = expand(config.get("secretFile", str(DIR / "secret")))
-    delete_key = False
-    if secret.exists():
+    config = migrate(load(CONFIG, {}))
+    bots = config["bots"].values() if config else [new_bot("default")]
+    secrets = [p for p in (expand(bot["secretFile"]) for bot in bots) if p.exists()]
+    delete_keys = False
+    if secrets:
         if args.delete_key:
-            delete_key = True
+            delete_keys = True
         elif not args.keep_key and INTERACTIVE:
-            delete_key = yes("Also delete the saved webhook key?", False)
+            delete_keys = yes("Also delete the saved webhook key%s?" % ("s" if len(secrets) > 1 else ""), False)
 
     stop()
     if manifest.get("launchAgent") and PLIST.exists():
         PLIST.unlink()
-    if delete_key:
-        secret.unlink()
+    if delete_keys:
+        for secret in secrets:
+            secret.unlink()
     for item in manifest.get("files", []):
         p = Path(item)
         try:
             resolved = p.resolve()
         except OSError:
             continue
-        secret_path = secret.resolve() if secret.exists() else secret
-        if resolved != secret_path and DIR in resolved.parents and (p.is_file() or p.is_symlink()):
+        if resolved not in [secret.resolve() for secret in secrets] and DIR in resolved.parents and (p.is_file() or p.is_symlink()):
             p.unlink()
     MANIFEST.unlink()
     if manifest.get("createdDir"):
@@ -564,8 +784,9 @@ def uninstall():
         except OSError:
             pass
     print("grok-bot-wake uninstalled.")
-    if secret.exists():
-        print("Saved webhook key kept at %s." % secret)
+    if not delete_keys:
+        for secret in secrets:
+            print("Saved webhook key kept at %s." % secret)
 
 def stop_command():
     stop()
@@ -574,6 +795,13 @@ def stop_command():
 actions = {
     "install": install,
     "check": lambda: preflight(load(CONFIG, {})),
+    "bots": list_bots,
+    "add-bot": add_bot,
+    "update-bot": update_bot,
+    "remove-bot": remove_bot,
+    "set-fallback": set_fallback,
+    "clear-fallback": clear_fallback,
+    "routes": show_routes,
     "set-key": set_key,
     "test": run_test,
     "start": start,
@@ -583,8 +811,7 @@ actions = {
     "plist": lambda: sys.stdout.write(make_plist(require_config()).decode()),
 }
 try:
-    if args.action in ("install", "set-key", "start"):
-        os.umask(0o077)
+    os.umask(0o077)
     actions[args.action]()
 except KeyboardInterrupt:
     print("\nCancelled.", file=sys.stderr)
