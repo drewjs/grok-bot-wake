@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """grok-bot-wake: watch every T3 project and POST run-ended / needs-input events to the bot that owns it."""
-import fcntl, json, os, re, signal, socket, sqlite3, subprocess, sys, time
+import fcntl, json, os, re, signal, socket, sqlite3, subprocess, sys, threading, time, uuid
 import urllib.request, urllib.error
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "0.0.1"  # the only place to change it; CHANGELOG.md and the git tag follow it
+VERSION = "0.1.0"  # the only place to change it; CHANGELOG.md and the git tag follow it
 HERE = Path(__file__).resolve().parent
 ENDED = {"completed", "failed", "interrupted", "cancelled", "rolled_back"}
 ACTIVE = {"preparing", "queued", "starting", "running", "waiting"}
+APPROVALS = {"command", "file-read", "file-change", "mcp-elicitation", "permission"}
+DAY = 24 * 3600
 
 def expand(value):
     return Path(os.path.expandvars(os.path.expanduser(value)))
@@ -36,12 +39,15 @@ class FormatError(RuntimeError):
         super().__init__("T3's database is not in the expected format: %s. Nothing can be routed "
                          "until grok-bot-wake supports this T3 version." % problem)
 
-def read_projects(t3_home):
-    """Return {project id: (title, folder)}. T3 has no project-list command, so read its database."""
+def open_t3(t3_home):
     db = t3_home / "userdata" / "statev2.sqlite"
     if not db.exists():
         db = t3_home / "userdata" / "state.sqlite"
-    conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    return sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+
+def read_projects(t3_home):
+    """Return {project id: (title, folder)}. T3 has no project-list command, so read its database."""
+    conn = open_t3(t3_home)
     try:
         found = {row[1] for row in conn.execute("PRAGMA table_info(projection_projects)")}
         missing = {"project_id", "title", "workspace_root", "deleted_at"} - found
@@ -57,6 +63,28 @@ def read_projects(t3_home):
     # Scratch threads have no repo, even if a parent of T3's data folder is one.
     scratch = os.path.realpath(t3_home / "scratch")
     return {pid: (title, None if os.path.realpath(root) == scratch else root) for pid, title, root in rows}
+
+def json_field(table, path):
+    # Without the guard, one row with broken JSON fails the whole query.
+    return "CASE WHEN json_valid(%s.payload_json) THEN json_extract(%s.payload_json, '%s') END" % (table, table, path)
+
+Request = namedtuple("Request", "id kind created live thread project title parent parent_title")
+
+def read_requests(t3_home):
+    """Return what delegated sub-threads are waiting for. T3 leaves these threads out of its thread list."""
+    conn = open_t3(t3_home)
+    try:
+        return [Request(*row) for row in conn.execute(
+            "SELECT r.runtime_request_id, r.kind, r.created_at, %s = 'live', t.thread_id, t.project_id, t.title, %s, p.title "
+            "FROM orchestration_v2_projection_runtime_requests r "
+            "JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id "
+            "LEFT JOIN orchestration_v2_projection_threads p ON p.thread_id = %s "
+            "WHERE r.status = 'pending' AND t.archived_at IS NULL AND t.deleted_at IS NULL AND %s = 'subagent' "
+            "ORDER BY r.kind = 'user_input', r.created_at" % (
+                json_field("r", "$.responseCapability.type"), json_field("t", "$.lineage.parentThreadId"),
+                json_field("t", "$.lineage.parentThreadId"), json_field("t", "$.lineage.relationshipToParent")))]
+    finally:
+        conn.close()
 
 def repo_from_remote(url):
     """Reduce an SSH or HTTPS remote to lower-case owner/name, or None for a local path."""
@@ -141,12 +169,94 @@ def route(routes, title, folder):
             return name, repo, "project name"
     return fallback, repo, "fallback" if fallback else "no bot owns it and there is no fallback"
 
+class State:
+    """What must survive a restart. Every change is one transaction."""
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS projects(project_id TEXT PRIMARY KEY, baseline TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS threads(thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                status TEXT NOT NULL, run_id TEXT, ended TEXT);
+            CREATE TABLE IF NOT EXISTS deliveries(thread_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, bot TEXT NOT NULL,
+                payload TEXT NOT NULL, created REAL NOT NULL, attempts INTEGER NOT NULL, next_attempt REAL NOT NULL,
+                result TEXT);
+        """)
+        self.run("UPDATE deliveries SET next_attempt = min(created, ?)", time.time())  # all due now, oldest first
+
+    def run(self, sql, *values):
+        """Run one statement. Return its rows, or the number of rows it changed."""
+        with self.lock, self.db:
+            cursor = self.db.execute(sql, values)
+            return cursor.fetchall() if cursor.description else cursor.rowcount
+
+    def projects(self):
+        return {row[0] for row in self.run("SELECT project_id FROM projects")}
+
+    def baseline(self, project):
+        rows = self.run("SELECT baseline FROM projects WHERE project_id = ?", project)
+        return parse_time(rows[0][0]) if rows else None
+
+    def begin(self, project, baseline, threads):
+        with self.lock, self.db:
+            self.db.executemany("REPLACE INTO threads VALUES (?, ?, ?, ?, NULL)", threads)
+            self.db.execute("REPLACE INTO projects VALUES (?, ?)", (project, baseline))
+
+    def forget(self, project):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM threads WHERE project_id = ?", (project,))
+            self.db.execute("DELETE FROM projects WHERE project_id = ?", (project,))
+
+    def thread(self, tid):
+        """Return (status, run id, last reported end), or None if the thread was never seen."""
+        rows = self.run("SELECT status, run_id, ended FROM threads WHERE thread_id = ?", tid)
+        return rows[0] if rows else None
+
+    def record(self, thread, bot=None, event=None):
+        """Save a thread (id, project, status, run id, ended) as seen, together with its event if it has one.
+
+        Return the (bot, payload) that no longer waits because of this, or None."""
+        with self.lock, self.db:
+            self.db.execute("REPLACE INTO threads VALUES (?, ?, ?, ?, ?)", thread)
+            old = self.db.execute("SELECT bot, payload FROM deliveries WHERE thread_id = ?", thread[:1]).fetchone()
+            if event:
+                now = time.time()
+                self.db.execute("REPLACE INTO deliveries VALUES (?, ?, ?, ?, ?, 0, ?, NULL)",
+                                (thread[0], event["eventId"], bot, json.dumps(event), now, now))
+            elif old and thread[2] != "needs_input" and json.loads(old[1])["status"] == "needs_input":
+                self.db.execute("DELETE FROM deliveries WHERE thread_id = ?", thread[:1])
+            else:
+                old = None
+        return old
+
+    def alerts(self):
+        """Return (event id, bot, payload, request id) of each waiting sub-thread alert."""
+        rows = self.run("SELECT event_id, bot, payload, run_id FROM deliveries JOIN threads USING (thread_id)")
+        return [row for row in rows if json.loads(row[2])["parentThreadId"]]
+
+    def due(self):
+        return self.run("SELECT event_id, bot, payload, created, attempts, result, min(next_attempt) FROM deliveries "
+                        "WHERE next_attempt <= ? GROUP BY bot", time.time())
+
+    # An event can be replaced or dropped while it is being sent. These two then change nothing and return 0.
+    def schedule(self, event_id, attempts, next_attempt, result):
+        return self.run("UPDATE deliveries SET attempts = ?, next_attempt = ?, result = ? WHERE event_id = ?",
+                        attempts, next_attempt, result, event_id)
+
+    def finish(self, event_id):
+        return self.run("DELETE FROM deliveries WHERE event_id = ?", event_id)
+
+def about(bot, payload):
+    return "thread=%s status=%s bot=%s" % (payload["threadId"], payload["status"], bot)
+
 class Watcher:
     def __init__(self, config, config_file):
         self.config = config
         self.config_file = config_file
         self.config_stamp = None
         self.interval = float(config.get("pollSeconds", 2))
+        self.retry = float(config.get("retrySeconds", 5))
+        self.question_grace = float(config.get("questionGraceSeconds", 180))
         self.t3_home = expand(config["t3Home"])
         self.log_file = expand(config["logFile"])
         command = os.path.expandvars(os.path.expanduser(config.get("t3Command", "t3")))
@@ -157,9 +267,7 @@ class Watcher:
         self.routes = ({}, None)  # bots by name, fallback name
         self.queues = {}  # bot name -> single worker, so a slow webhook only delays its own bot
         self.info = {}  # project id -> (title, folder)
-        self.projects = {}  # project id -> baseline time, or None until first successful read
-        self.seen = {}
-        self.sent = set()
+        self.projects = {}  # project id -> whether this process has read its threads
         self.errors = {}
 
     def log(self, msg):
@@ -206,13 +314,13 @@ class Watcher:
         self.info = discovered
         for project, (title, _) in discovered.items():
             if project not in self.projects:
-                self.projects[project] = None
+                self.projects[project] = False
                 self.log("discovered project=%s title=%r" % (project, title))
-        for project in list(self.projects):
-            if project not in discovered:
-                del self.projects[project]
-                self.errors.pop("project=" + project, None)
-                self.log("project no longer present project=" + project)
+        for project in (self.state.projects() | set(self.projects)) - set(discovered):
+            self.state.forget(project)
+            self.projects.pop(project, None)
+            self.errors.pop("project=" + project, None)
+            self.log("project no longer present project=" + project)
 
     def poll(self, project, info, started_read):
         self.process(project, info, self.list_threads(project), started_read)
@@ -220,83 +328,153 @@ class Watcher:
     def process(self, project, info, threads, started_read):
         if project not in self.projects:
             return
-        baseline = self.projects[project]
+        # Older T3 versions list delegated sub-threads too.
+        threads = [t for t in threads if t.get("relationshipToParent") != "subagent"]
+        baseline = self.state.baseline(project)
         if baseline is None:
-            for t in threads:
-                self.seen[t["threadId"]] = (state_of(t), t.get("latestRunId"))
-            self.projects[project] = started_read
-            self.log("baseline project=%s threads=%d (no notifications)" % (project, len(threads)))
+            self.state.begin(project, iso(started_read),
+                             [(t["threadId"], project, state_of(t), t.get("latestRunId")) for t in threads])
+        if not self.projects[project]:
+            self.projects[project] = True
+            self.log("baseline project=%s threads=%d (%s)" % (
+                project, len(threads), "continuing from saved state" if baseline else "no notifications"))
+        if baseline is None:
             return
-        changed = [t for t in threads if self.seen.get(t["threadId"]) != (state_of(t), t.get("latestRunId"))]
+        changed = [t for t in threads
+                   if (self.state.thread(t["threadId"]) or ())[:2] != (state_of(t), t.get("latestRunId"))]
         if not changed:
             return
         # If this raises, the threads stay unseen and the next poll tries again.
         target = route(self.routes, *info)
+        failed = None
         for t in changed:
             try:
-                self.process_thread(t, baseline, info[0], target)
+                self.process_thread(t, project, baseline, info[0], target)
             except Exception as e:
-                self.log("thread processing error project=%s: %s" % (project, type(e).__name__))
+                failed = e
+        if failed:
+            raise failed
 
-    def process_thread(self, t, baseline, project_title, target):
-        tid = t["threadId"]
-        cur = (state_of(t), t.get("latestRunId"))
-        prev = self.seen.get(tid)
-        self.seen[tid] = cur
-        status, run = cur
-        prev_status = prev[0] if prev else None
-        fire = None
-        if prev is None:
+    def process_thread(self, t, project, baseline, project_title, target):
+        tid, status, run = t["threadId"], state_of(t), t.get("latestRunId")
+        prev_status, prev_run, ended = self.state.thread(tid) or (None, None, None)
+        fire = False
+        if prev_status is None:
             created = parse_time(t.get("createdAt"))
             is_new = created is not None and created >= baseline
-            if is_new and (status == "needs_input" or status in ENDED):
-                fire = status
+            fire = is_new and (status == "needs_input" or status in ENDED)
         elif status == "needs_input":
-            fire = "needs_input"
-        elif status in ENDED and (prev_status in ACTIVE or prev_status == "needs_input" or prev[1] != run):
-            fire = status
-        if not fire:
-            return
-        if fire != "needs_input":
-            key = (tid, run, fire)
-            if key in self.sent:
-                return
-            self.sent.add(key)
+            fire = True
+        elif status in ENDED:
+            fire = prev_status in ACTIVE or prev_status == "needs_input" or prev_run != run
+        if fire and status in ENDED:
+            fire = ended != "%s %s" % (run, status)
+            ended = "%s %s" % (run, status)
+        thread = (tid, project, status, run, ended)
+        if fire:
+            self.report(thread, t.get("title"), t.get("updatedAt"), project_title, target,
+                        "prev=%s t3UpdatedAt=%s" % (prev_status, t.get("updatedAt")))
+        else:
+            self.log_dropped(self.state.record(thread), "no longer waiting for input")
+
+    def report(self, thread, title, event_time, project_title, target, detail, parent=(None, None)):
+        tid, _, status, _, _ = thread
         bot, repo, reason = target
-        title = (t.get("title") or "")[:200]
-        payload = {"threadId": tid, "title": title, "status": fire, "eventTime": t.get("updatedAt"), "machine": self.machine,
-                   "project": project_title, "repo": repo}
-        self.log("detected thread=%s status=%s prev=%s t3UpdatedAt=%s title=%r" %
-                 (tid, fire, prev_status, t.get("updatedAt"), title))
+        when = parse_time(event_time)
+        if when and time.time() - when.timestamp() > DAY:
+            bot, reason = None, "older than 24 hours"
+        title = (title or "")[:200]
+        event = {"eventId": uuid.uuid4().hex, "threadId": tid, "title": title, "status": status, "eventTime": event_time,
+                 "machine": self.machine, "project": project_title, "repo": repo,
+                 "parentThreadId": parent[0], "parentTitle": parent[1] and parent[1][:200]}
+        replaced = self.state.record(thread, bot, event if bot else None)
+        self.log("detected thread=%s status=%s %s title=%r" % (tid, status, detail, title))
+        self.log_dropped(replaced, "replaced by a newer event")
         where = "project=%r repo=%s" % (project_title, repo or "none")
         if bot is None:
-            self.log("skipped thread=%s status=%s %s: %s" % (tid, fire, where, reason))
+            self.log("skipped thread=%s status=%s %s: %s" % (tid, status, where, reason))
             return
-        self.log("routed thread=%s status=%s %s bot=%s (%s)" % (tid, fire, where, bot, reason))
-        queue = self.queues.setdefault(bot, ThreadPoolExecutor(max_workers=1))
-        queue.submit(self.deliver, bot, payload)
+        self.log("routed thread=%s status=%s %s bot=%s (%s)" % (tid, status, where, bot, reason))
 
-    def deliver(self, name, payload):
+    def log_dropped(self, dropped, reason):
+        if dropped:
+            self.log("dropped %s: %s" % (about(dropped[0], json.loads(dropped[1])), reason))
+
+    def poll_subthreads(self):
+        """Report delegated sub-threads that wait for the owner. Neither they nor their parents show it in T3's list."""
         try:
-            result = self.post(name, payload)
-        except Exception as e:
-            result = "error " + type(e).__name__
-        self.log("post thread=%s status=%s bot=%s -> %s" % (payload["threadId"], payload["status"], name, result))
+            requests = read_requests(self.t3_home)
+        except sqlite3.Error as e:
+            self.error("sub-thread alerts", "sub-thread alerts are off: %s" % e)
+            return
+        self.recovered("sub-thread alerts")
+        pending = {r.id for r in requests}
+        for event_id, bot, payload, request in self.state.alerts():
+            if request not in pending and self.state.finish(event_id):
+                self.log_dropped((bot, payload), "no longer waiting for input")
+        info = self.info
+        now = datetime.now(timezone.utc)
+        chosen, old = {}, {}
+        for r in requests:
+            baseline, created = self.state.baseline(r.project), parse_time(r.created)
+            if not r.live or r.project not in info or baseline is None or created < baseline:
+                continue
+            age = (now - created).total_seconds()
+            # T3 wakes the parent agent to answer a question, so give it time to do that.
+            if r.kind in APPROVALS or (r.kind == "user_input" and age >= self.question_grace):
+                (old if age > DAY else chosen).setdefault(r.thread, r)
+        failed = None
+        for r in {**old, **chosen}.values():
+            status, run, ended = self.state.thread(r.thread) or (None, None, None)
+            if (status, run) == ("needs_input", r.id):
+                continue
+            try:
+                self.report((r.thread, r.project, "needs_input", r.id, ended), r.title, r.created, info[r.project][0],
+                            route(self.routes, *info[r.project]), "parent=%s kind=%s" % (r.parent, r.kind),
+                            (r.parent, r.parent_title))
+            except Exception as e:
+                failed = e
+        if failed:
+            raise failed
 
-    def post(self, name, payload):
+    def deliver(self, event_id, name, payload, created, attempts, last):
+        payload = json.loads(payload)
+        event = about(name, payload)
         # Look the bot up now, so its current key only goes to its current URL.
         bot = self.routes[0].get(name)
         if bot is None:
-            return "skipped (bot was removed)"
+            if self.state.finish(event_id):
+                self.log("post %s -> skipped (bot was removed)" % event)
+            return
+        if time.time() >= created + DAY:
+            if self.state.finish(event_id):
+                self.log("gave up %s after 24 hours, last result: %s" % (event, last or "not tried"))
+            return
+        delay = min(self.retry * 2 ** min(attempts, 20), 300)
+        # Saved before sending, so an event whose result cannot be saved waits too, instead of going out in a loop.
+        if not self.state.schedule(event_id, attempts + 1, time.time() + delay, last):
+            return
+        try:
+            accepted, result, took = self.post(bot, payload)
+        except Exception as e:
+            accepted, result, took = False, "error " + type(e).__name__, ""
+        if accepted:
+            self.state.finish(event_id)
+            self.log("post %s -> %s%s" % (event, result, took))
+        elif self.state.schedule(event_id, attempts + 1, min(time.time() + delay, created + DAY), result) and result != last:
+            self.log("post %s -> %s%s, will retry" % (event, result, took))
+
+    def post(self, bot, payload):
+        """Return (whether the webhook accepted it, the result, how long it took)."""
         try:
             secret = bot["secretFile"].read_text().strip()
         except FileNotFoundError:
-            return "skipped (no secret file yet)"
+            return False, "skipped (no secret file yet)", ""
         if not secret:
-            return "skipped (secret file is empty)"
+            return False, "skipped (secret file is empty)", ""
         mode = bot["secretFile"].stat().st_mode & 0o777
         if mode & 0o077:
-            return "skipped (secret file must be chmod 600)"
+            return False, "skipped (secret file must be chmod 600)", ""
         req = urllib.request.Request(bot["webhookUrl"], data=json.dumps(payload).encode(),
             method="POST", headers={
                 "Content-Type": "application/json",
@@ -312,8 +490,8 @@ class Watcher:
         except Exception as e:
             reason = getattr(e, "reason", None)  # what a URLError is really about, such as a certificate
             kind = type(reason if isinstance(reason, Exception) else e).__name__
-            return "error %s after %.2fs" % (kind, time.monotonic() - t0)
-        return "HTTP %s in %.2fs" % (code, time.monotonic() - t0)
+            return False, "error " + kind, " after %.2fs" % (time.monotonic() - t0)
+        return 200 <= code < 300, "HTTP %s" % code, " in %.2fs" % (time.monotonic() - t0)
 
     def run(self, lock_dir):
         lock = open(lock_dir / "watch.lock", "w")
@@ -327,12 +505,24 @@ class Watcher:
         except Exception as e:
             self.log("watcher not started, config error: %s: %s" % (type(e).__name__, e))
             sys.exit(0)
+        try:
+            self.state = State(lock_dir / "state.sqlite")
+        except Exception as e:
+            self.log("watcher not started, state error: %s: %s" % (type(e).__name__, e))
+            sys.exit(0)
         (lock_dir / "watch.pid").write_text(str(os.getpid()) + "\n")
         self.log("watcher started pid %d, all projects, poll every %.1fs" % (os.getpid(), self.interval))
         pool = ThreadPoolExecutor(max_workers=8)
-        pending = {}  # future -> project
+        jobs = {}  # future -> (key, what failed if it raises)
         busy = set()
         due = {}
+        def start(pool, key, problem, fn, *args):
+            busy.add(key)
+            jobs[pool.submit(fn, *args)] = key, problem
+        def poll(key, fn, *args):
+            if key not in busy and now >= due.get(key, 0):
+                due[key] = now + self.interval
+                start(pool, key, "poll error", fn, *args)
         next_discovery = 0.0
         while True:
             now = time.monotonic()
@@ -346,30 +536,35 @@ class Watcher:
                     self.sync(read_projects(self.t3_home))
                     self.recovered("discovery")
                 except FormatError as e:
-                    self.sync({})
+                    self.info = {}  # stop polling, but keep the saved state for when T3 can be read again
                     self.error("discovery", str(e))
                 except Exception as e:
                     self.error("discovery", "discovery error: %s: %s" % (type(e).__name__, e))
                 next_discovery = now + self.interval
             for project, info in self.info.items():
-                if project not in busy and now >= due.get(project, 0):
-                    busy.add(project)
-                    due[project] = now + self.interval
-                    pending[pool.submit(self.poll, project, info, datetime.now(timezone.utc))] = project
-            if pending:
-                done, _ = wait(list(pending), timeout=0.2, return_when=FIRST_COMPLETED)
+                poll("project=" + project, self.poll, project, info, datetime.now(timezone.utc))
+            poll("sub-threads", self.poll_subthreads)
+            try:
+                for event_id, bot, *rest, _ in self.state.due():
+                    if "bot=" + bot not in busy:
+                        queue = self.queues.setdefault(bot, ThreadPoolExecutor(max_workers=1))
+                        start(queue, "bot=" + bot, "send error", self.deliver, event_id, bot, *rest)
+                self.recovered("state")
+            except Exception as e:
+                self.error("state", "state error: %s: %s" % (type(e).__name__, e))
+            if jobs:
+                done, _ = wait(list(jobs), timeout=0.2, return_when=FIRST_COMPLETED)
             else:
                 time.sleep(0.2)
                 done = []
             for future in done:
-                project = pending.pop(future)
-                busy.discard(project)
+                key, problem = jobs.pop(future)
+                busy.discard(key)
                 try:
                     future.result()
-                    self.recovered("project=" + project)
+                    self.recovered(key)
                 except Exception as e:
-                    self.error("project=" + project,
-                               "poll error project=%s: %s: %s" % (project, type(e).__name__, e))
+                    self.error(key, "%s %s: %s: %s" % (problem, key, type(e).__name__, e))
 
 def main():
     os.umask(0o077)
