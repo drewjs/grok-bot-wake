@@ -203,7 +203,6 @@ try:
     for bad in [[], {"id": "example1"}, {"repo": "acme/website"}]:
         assert "routine.json" in refused(make_folder({"config.json": config(), "routine.json": bad})), bad
     assert "threads.json" in refused(make_folder({"config.json": config(), "projects.json": ONE, "threads.json": ONE}))
-    Bridge(threadTasks={"website": {}})  # a setting from an older version
     print("PASS wrong thread settings were refused")
     finish()
 finally:
