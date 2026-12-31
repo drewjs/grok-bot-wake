@@ -97,7 +97,7 @@ This is everything a notification contains:
 - The Mac must be awake and online, with T3 Code and the watcher running. Events that happen while the watcher is stopped are missed, and failed deliveries are not retried.
 - Start at login is off unless you turn it on. Both settings are tested with macOS's launchd, but not yet through a real log-out or restart.
 - launchd runs the watcher, so macOS may ask before it can read projects in Desktop, Documents, or Downloads. This is not tested yet.
-- Needs-input is confirmed with one real provider: Claude asking a question on macOS, using the earlier single-bot version. Approval requests are not confirmed.
+- Needs-input wake-ups have been tested with only one real provider: a Claude question on macOS, with the earlier single-bot version. Approval requests are not confirmed.
 - Routing to several bots is tested with three real Grok Bots on one Mac. A finished Claude thread in each of three repos woke only its own bot, within about 2 seconds. Other providers and several Macs are not tested this way yet.
 - A T3 Code update could change its database. The watcher then logs the problem and sends nothing until it is updated.
 
