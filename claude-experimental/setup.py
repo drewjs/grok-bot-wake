@@ -275,13 +275,18 @@ def yes(question, default):
     return default if "/" in answer else answer.lower().startswith("y")
 
 
-def default_environment():
-    """Return the environment picked with /remote-env in Claude Code, or None."""
+def claude_setting(group, key):
+    """Return one of the owner's Claude Code settings, or None."""
     try:
-        found = json.loads((Path.home() / ".claude" / "settings.json").read_text())["remote"]["defaultEnvironmentId"]
-        return found if re.fullmatch(ENVIRONMENT, found) else None
+        return json.loads((Path.home() / ".claude" / "settings.json").read_text())[group][key]
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def default_environment():
+    """Return the environment picked with /remote-env in Claude Code, or None."""
+    found = claude_setting("remote", "defaultEnvironmentId")
+    return found if isinstance(found, str) and re.fullmatch(ENVIRONMENT, found) else None
 
 
 def guide(config):
@@ -331,11 +336,63 @@ def replace_tunnels(config, pids):
     fail("The other ngrok did not stop.")
 
 
+def steps():
+    """Show what the owner does after an install, for an agent to pass on."""
+    config = load_config()
+    if not config.get("webhookUrl"):
+        fail("The bridge is not installed. Run install first.")
+    if config.get("ngrokCommand") and not public_address():
+        fail(tunnel_error() or "The tunnel has no address yet. Run start first.")
+    next_steps(config)
+    print(SECRET_STEPS.format(host=config["webhookUrl"].split("/")[2]))
+
+
 def next_steps(config):
     if not config.get("ngrokCommand"):
         print(COMMAND_STEPS.format(command=shlex.quote(str(DIR / COMMAND))))
     elif address := public_address():
         print(CONNECTOR_STEPS.format(address=address, setup=shlex.quote(str(DIR / "setup.py"))))
+
+
+def check():
+    """Say what is ready for an install and what is missing. Changes nothing."""
+    config, missing = load_config(), 0
+
+    def line(ok, good, bad, needed=True):
+        nonlocal missing
+        missing += needed and not ok
+        print(f"{'OK     ' if ok else 'MISSING' if needed else 'NOTE   '} {good if ok else bad}")
+
+    claude = shutil.which(os.path.expanduser(args.claude or config.get("claudeCommand") or "claude"))
+    line(claude, "Claude Code is installed", "The claude command was not found. Install Claude Code, or pass --claude PATH")
+    account = {}
+    if claude:
+        try:
+            r = subprocess.run([claude, "auth", "status"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, universal_newlines=True, timeout=30)
+            account = json.loads(r.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    line(isinstance(account, dict) and account.get("loggedIn") is True and account.get("authMethod") == "claude.ai",
+         "Claude Code is signed in with a claude.ai account",
+         "Claude Code is not signed in with a claude.ai account. The owner runs: claude auth login")
+    line(claude_setting("permissions", "defaultMode") == "auto", "Auto mode is the default in Claude Code",
+         "Auto mode is not the default in ~/.claude/settings.json, so new threads cannot start")
+    line(config.get("environmentId") or default_environment(), "A Claude cloud environment is picked",
+         "No Claude cloud environment is picked. The owner types /remote-env in Claude Code")
+    ngrok = shutil.which(os.path.expanduser(args.ngrok or config.get("ngrokCommand") or "ngrok"))
+    line(ngrok, "ngrok is installed", "ngrok is not installed. Only the connector needs it: brew install ngrok", False)
+    if ngrok:
+        folder = Path.home() / "Library" / "Application Support" / "ngrok" / "ngrok.yml"
+        line(folder.exists() and re.search(r"^\s*authtoken:\s*\S", folder.read_text(errors="replace"), re.M),
+             "ngrok has an account", "ngrok has no account yet. Only the connector needs it: ngrok config add-authtoken", False)
+    if (DIR / "server.py").exists():
+        line(answers(config), "The bridge is already installed here, and answers",
+             "The bridge is already installed here, but does not answer. Run status", False)
+    else:
+        line(not port_in_use(config), f"Port {config.get('port', 8787)} is free",
+             f"Another program uses port {config.get('port', 8787)}. Pass a free one to install with --port", False)
+    sys.exit(1 if missing else 0)
 
 
 def copy_key():
@@ -355,8 +412,8 @@ def install():
     config = {**load_config(), **{key: value for key, value in given.items() if value is not None}}
     if not config.get("webhookUrl"):
         fail("Give the Grok Bot webhook URL with --webhook. Nothing was changed.")
-    if args.environment:
-        config["environmentId"] = args.environment
+    if args.environment or not guided and not config.get("environmentId"):
+        config["environmentId"] = args.environment or default_environment()
     ngrok = None if args.no_ngrok else args.ngrok or config.get("ngrokCommand")
     for key, command in [("claudeCommand", args.claude or config.get("claudeCommand") or "claude"), ("ngrokCommand", ngrok)]:
         path = shutil.which(os.path.expanduser(command)) if command else None
@@ -381,7 +438,7 @@ def install():
     stop()  # before the settings change, because the port or the tunnel may differ
     save(DIR / "config.json", (json.dumps(config, indent=2) + "\n").encode())
     start(autostart)
-    status(steps=True)
+    status(steps=guided)
 
 
 def status(steps=False):
@@ -414,6 +471,9 @@ def status(steps=False):
     else:
         print(f"Command for Grok Bot: {DIR / COMMAND}")
     print("Start at login: " + ("on" if autostart_on() else "off"))
+    if not config.get("environmentId"):
+        print("New threads cannot start yet: no Claude cloud environment is set. The owner types /remote-env in Claude Code. "
+              "Then run install again.")
     if not healthy:
         sys.exit(1)
     if steps:
@@ -450,7 +510,7 @@ if __name__ == "__main__":
     if sys.platform != "darwin":
         fail("This tool supports only macOS.")
     parser = argparse.ArgumentParser(description="Install and manage the Claude bridge.")
-    parser.add_argument("action", choices=["install", "status", "start", "stop", "autostart", "copy-key", "uninstall"])
+    parser.add_argument("action", choices=["check", "routine", "install", "steps", "status", "start", "stop", "autostart", "copy-key", "uninstall"])
     parser.add_argument("value", nargs="?", choices=["on", "off"], help="for autostart")
     parser.add_argument("--dir", default=str(SOURCE) if (SOURCE / "config.json").exists() else "~/.grok-claude",
                         help="installation folder (default: ~/.grok-claude)")
@@ -470,7 +530,13 @@ if __name__ == "__main__":
     if (args.action == "autostart") != (args.value is not None):
         parser.error("use on or off with autostart, and only there")
     DIR = Path(os.path.expanduser(args.dir)).resolve()
-    if args.action == "install":
+    if args.action == "check":
+        check()
+    elif args.action == "routine":
+        print(ROUTINE_STEPS)
+    elif args.action == "steps":
+        steps()
+    elif args.action == "install":
         install()
     elif args.action == "status":
         status()

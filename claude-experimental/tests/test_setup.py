@@ -11,7 +11,7 @@ try:
     assert not dest.exists() and "Not installed" in run("status", expected=1)
     print("PASS a refused install changed nothing")
 
-    out = run("install", "--webhook", WEBHOOK, *options)
+    out = run("install", "--webhook", WEBHOOK, *options) + run("steps")
     assert "Server URL: https://bridge-example.test/mcp" in out and "does not answer yet" in out, out
     first = pids()
     assert set(first) == {"bridge", "tunnel"} and status_of() == "405", (first, out)

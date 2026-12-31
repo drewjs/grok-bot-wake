@@ -9,7 +9,7 @@ try:
     bridge = Bridge()
     bridge.tool("add_project", name="alpha", session_id="session_example1")
     text = bridge.tool("add_project", name="beta-2", session_id="session_example2")
-    assert "alpha" in text and "beta-2" in text, text
+    assert "alpha" in text and "beta-2" in text and "Project instructions" in text, text
     assert bridge.stored("projects.json") == {"alpha": "session_example1", "beta-2": "session_example2"}
     job = bridge.send("Hello", project="beta-2")
     assert calls()[-1][-1] == "session_example2"

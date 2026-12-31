@@ -43,6 +43,34 @@ try:
     assert "not a scheduled task in Claude" in out and "Always include the request_id" in out
     print("PASS a new owner was guided through the routine, the key and the environment")
 
+    assert "claude-wake with a webhook" in run("routine")
+    (dest / "config.json").unlink()
+    out = run("install", "--webhook", WEBHOOK, *options)
+    assert json.loads((dest / "config.json").read_text())["environmentId"] == "env_picked1"
+    assert "no Claude cloud environment" not in out, out
+    out = run("steps")
+    assert out.index("Add a custom connector") < out.index("host: example.com") and "bridge-example.test/mcp" in out, out
+    (home / ".claude" / "settings.json").unlink()
+    (dest / "config.json").unlink()
+    assert "no Claude cloud environment" in run("install", "--webhook", WEBHOOK, *options)
+    print("PASS an agent installed without questions and got the owner's steps")
+
+    run("stop")
+    (dest / "tunnel.log").unlink()
+    assert "no address yet" in run("steps", expected=1)
+    run("start")
+    signed_in = tmp / "bin" / "claude"
+    signed_in.write_text("#!/bin/sh\necho '{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}'\n")
+    signed_in.chmod(0o700)
+    before = (dest / "config.json").read_bytes()
+    out = run("check", "--claude", str(tmp / "none"), expected=1)
+    assert out.count("MISSING") == 4 and "NOTE    ngrok has no account" in out and "answers" in out, out
+    (home / ".claude" / "settings.json").write_text(json.dumps(
+        {"permissions": {"defaultMode": "auto"}, "remote": {"defaultEnvironmentId": "env_picked1"}}))
+    out = run("check", "--claude", str(signed_in))
+    assert "MISSING" not in out and (dest / "config.json").read_bytes() == before, out
+    print("PASS check named what was missing and changed nothing")
+
     broken = ngrok.with_name("ngrok-broken")
     broken.write_text("#!/bin/sh\necho 'not authenticated ERR_NGROK_4018'\nsleep 600\n")
     broken.chmod(0o700)

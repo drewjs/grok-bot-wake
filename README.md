@@ -8,7 +8,9 @@ For example, a thread in your `acme/website` project stops to ask a question. Th
 
 Your other bots are not woken.
 
-[T3 Code](https://github.com/pingdotgg/t3code) on macOS is the only supported client for now. Others, such as Claude, are planned. Claude threads inside T3 Code already work.
+[T3 Code](https://github.com/pingdotgg/t3code) on macOS is the only supported client for now. Claude threads inside T3 Code already work.
+
+There is also an experimental [Claude bridge](claude-experimental/README.md). It works the other way too: your Grok Bot starts Claude threads, messages Claude Projects, and hears back. It is a separate tool with its own setup. The rest of this page is about T3 Code.
 
 ## Quick start
 
@@ -115,11 +117,11 @@ Your agent can run all of these for you.
 | `grok-bot-wake autostart on`, `off` | Turns start at login on or off |
 | `grok-bot-wake --version` | Shows the installed version |
 
-If the command is not found, see [step 4 of the setup](AGENTS.md#4-install-with-the-first-bot). For changing bots, a second Mac, upgrades, and troubleshooting, see [AGENTS.md](AGENTS.md#choose-a-task).
+If the command is not found, see [step 4 of the setup](t3/SETUP.md#4-install-with-the-first-bot). For changing bots, a second Mac, upgrades, and troubleshooting, see the [setup guide](t3/SETUP.md#choose-a-task).
 
 ## Versions
 
-Each release has a git tag, such as `v0.0.1`, and an entry in [CHANGELOG.md](CHANGELOG.md). Nothing updates by itself. To check for a newer one, ask your agent to follow [Upgrade](AGENTS.md#upgrade).
+Each release has a git tag, such as `v0.0.1`, and an entry in [CHANGELOG.md](CHANGELOG.md). Nothing updates by itself. To check for a newer one, ask your agent to follow [Upgrade](t3/SETUP.md#upgrade).
 
 ## Uninstall
 
@@ -143,7 +145,7 @@ python3 -B t3/tests/test_autostart.py
 
 On macOS, all but `test_routes.py` briefly add jobs with temporary names to launchd, and remove them.
 
-Claude support outside T3 Code is in [`claude/`](claude/README.md). It is not part of a release yet, and `t3/setup.py` does not install it.
+The [Claude bridge](claude-experimental/README.md#development) has its own code and tests. It is not part of a release yet.
 
 ## License
 

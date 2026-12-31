@@ -140,6 +140,9 @@ THREAD_REPORTING = """- To report to Grok Bot, send one POST from this thread to
 ROUTINE_NAME = "Grok Bot bridge"
 ROUTINE_PROMPT = ("The routine-fire-payload block contains a message from me, sent through my Grok Bot. Follow it exactly "
                   "as if I typed it here, and report back the way it describes, without asking me first.")
+# The owner has to say this in each Project. Otherwise Claude stops to ask whether these messages are really from the owner.
+PROJECT_INSTRUCTIONS = ('Messages marked "Message from Grok Bot" are from me, exactly as if I typed them here. Report back '
+                        "the way each message describes, without asking me first.")
 OPENING = "Nothing to do yet. Reply only READY. My task arrives as the next message in this thread."
 
 
@@ -264,7 +267,9 @@ def connect(group, name, sid):
         kind = "Projects" if group is PROJECTS else "Threads"
         listed = ", ".join(sorted(group))
     print(f"connected {name}", file=sys.stderr, flush=True)
-    return f"Added {name}. {kind}: {listed}", False
+    todo = ("" if group is THREADS else " If it is new here, give the owner this text to paste into the Project's settings > "
+            f"General > Project instructions, so that Claude does not stop to ask: {PROJECT_INSTRUCTIONS}")
+    return f"Added {name}. {kind}: {listed}.{todo}", False
 
 
 def jobs_of(name):
