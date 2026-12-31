@@ -41,19 +41,17 @@ try:
     bridge.tool("rename_project", name="b" * 50, new_name="beta")
     print("PASS a renamed project kept its session and its jobs")
 
-    assert job in bridge.error("remove_project", name="beta")
-    assert "beta: 1 open jobs" in bridge.tool("list_projects")
     bridge.error("close_job", request_id="req_00000000")
-    bridge.tool("close_job", request_id=job)
     count = len(calls())
-    bridge.tool("remove_project", name="beta")
+    assert job in bridge.tool("remove_project", name="beta")
+    bridge.tool("close_job", request_id=job)
     bridge = bridge.restart()
     assert bridge.tool("list_projects") == "alpha: 0 open jobs"
     bridge.error("message_claude_project", message="Hello", project="beta")
     bridge.error("message_claude_project", message="Hello", request_id=job)
     assert len(calls()) == count and bridge.tool("list_jobs") == "No open jobs."
     bridge.tool("add_project", name="gamma", session_id="session_example2")
-    print("PASS a project was removed only after its jobs were closed")
+    print("PASS a project was removed, also with an open job")
     finish()
 finally:
     cleanup()

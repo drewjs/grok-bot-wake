@@ -20,7 +20,7 @@ try:
     bridge.folder.chmod(0o755)
     bridge = bridge.restart()
     bridge.tool("add_project", name="beta", session_id="session_example2")
-    open_job = bridge.send("Keep  this\nopen", project="beta", time_limit_minutes=45)
+    open_job = bridge.send("Keep  this\nopen", project="beta")
     closed_job = bridge.send("Close", project="alpha")
     bridge.tool("close_job", request_id=closed_job)
     modes = {p.name: p.stat().st_mode & 0o777 for p in bridge.folder.iterdir() if p.name != "config.json"}
@@ -31,7 +31,7 @@ try:
 
     jobs = bridge.stored("jobs.json")
     assert abs(jobs[open_job].pop("created") - time.time()) < 60 and abs(jobs[open_job].pop("last_sent") - time.time()) < 60
-    assert jobs[open_job] == {"project": "beta", "limit": 45, "closed": False, "summary": "Keep this open"}
+    assert jobs[open_job] == {"project": "beta", "closed": False, "summary": "Keep this open"}
     listed = bridge.tool("list_jobs"), bridge.tool("list_projects")
     again = bridge.restart()
     assert again.token == bridge.token
@@ -43,18 +43,18 @@ try:
 
     now = time.time()
     def job(minutes, **changes):
-        return {"project": "alpha", "limit": 30, "created": now - minutes * 60, "closed": False, "summary": "Old work",
+        return {"project": "alpha", "created": now - minutes * 60, "closed": False, "summary": "Old work",
                 "last_sent": now - minutes * 60, **changes}
     bridge = Bridge(projects=ONE, jobs={
-        "req_00000001": job(20), "req_00000002": job(120), "req_00000003": job(120, limit=240),
+        "req_00000001": job(20), "req_00000002": job(120), "req_00000003": job(120, limit=30),  # written by an older version
         "req_00000004": job(120, closed=True, project="removed"), "req_00000005": job(120, last_sent=int(now))})
     lines = bridge.tool("list_jobs").splitlines()
-    assert {line[:12]: "OVERDUE" in line for line in lines} == {
-        "req_00000001": False, "req_00000002": True, "req_00000003": False, "req_00000005": False}, lines
+    assert {line[:12]: int(re.search(r"last message (\d+) min ago", line).group(1)) for line in lines} == {
+        "req_00000001": 20, "req_00000002": 120, "req_00000003": 120, "req_00000005": 0}, lines
     assert all("[alpha]" in line and "Old work" in line for line in lines), lines
     bridge.send("Any news?", request_id="req_00000002")
-    assert "OVERDUE" not in bridge.tool("list_jobs")
-    print("PASS existing files were read and only late jobs were marked")
+    assert "req_00000002 [alpha] last message 0 min ago" in bridge.tool("list_jobs")
+    print("PASS existing files were read and showed the age of each job")
 
     # Without claudeCommand this server must never be asked to send anything.
     default = Bridge(use_default=True)
@@ -83,7 +83,7 @@ try:
         {"Alpha": "session_example1"}, {"alpha": "example1"}, {"alpha": None}, {"alpha": ["session_example1"]}])
     broken = [{"req_1": job(1)}, {"req_00000001": None}, {"req_00000001": {}}]
     broken += [{"req_00000001": job(1, **{key: value})} for key, value in [
-        ("project", 5), ("limit", "30"), ("created", "now"), ("closed", 0), ("summary", None), ("last_sent", None)]]
+        ("project", 5), ("created", "now"), ("closed", 0), ("summary", None), ("last_sent", None)]]
     refuse_all(("jobs.json", {"jobs.json": jobs}) for jobs in broken)
     print("PASS wrong values were named in a one-line error")
 

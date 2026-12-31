@@ -60,7 +60,7 @@ api()
 try:
     bridge = make(projects=ONE)
     task = 'Fix "it" in $(pwd) {rid}\n\u6f22 `x`'
-    rid, text = started(bridge, task, time_limit_minutes=90)
+    rid, text = started(bridge, task)
     assert text == ("Started a Claude thread. repo=website request_id=%s "
                     "thread_url=https://claude.ai/code/session_example9" % rid), text
     [(path, headers, body)] = fired
@@ -71,7 +71,7 @@ try:
     assert sent["text"].startswith(start), sent
     rules = sent["text"][len(start):]
     assert "from this thread to %s with" % WEBHOOK in rules and '"request_id" set to "%s"' % rid in rules, rules
-    assert "Time limit: 90 minutes" in rules and "{" not in rules and "coordinator" not in rules, rules
+    assert "{" not in rules and "coordinator" not in rules, rules
     assert not calls()
     print("PASS a new thread got the task exactly as written")
 
@@ -81,7 +81,7 @@ try:
     program, flag, prompt, cloud, target = calls()[-1]
     assert target == "session_example9" and "Follow-up:\nYes\n" in prompt, calls()[-1]
     assert "from this thread" in prompt and "https://claude.ai/code/session_example9" in prompt
-    assert "Time limit: 90 minutes" in prompt and "coordinator" not in prompt, prompt
+    assert "coordinator" not in prompt, prompt
     assert "alpha" in bridge.tool("list_projects") and "website" not in bridge.tool("list_projects")
     bridge.tool("close_job", request_id=rid)
     assert bridge.tool("list_jobs") == "No open jobs." and len(fired) == 1
@@ -102,15 +102,13 @@ try:
     assert "website" in text and "api" in text, text
     for repo in ["other", "", 5, ["api"]]:
         several.error("start_thread", task="Hello", repo=repo)
-    for bad in [None, 5, "", " \n", "x" * 4001, "a\0b", "\ud800"]:
+    for bad in [None, 5, "", " \n", "a\0b", "\ud800"]:
         several.error("start_thread", task=bad, repo="api")
-    for bad in [0, 241, "30", 1.5, True]:
-        several.error("start_thread", task="Hello", repo="api", time_limit_minutes=bad)
     assert "owner" in Bridge().error("start_thread", task="Hello")
     for token in [None, "", "short", "with spaces in the middle of it"]:
         assert "thread-token-website" in make(token=token).error("start_thread", task="Hello")
     assert len(fired) == count and several.tool("list_jobs") == "No open jobs."
-    started(several, "x" * 4000, repo="api")
+    started(several, "x" * 200_000, repo="api")
     print("PASS bad requests and missing tokens started nothing")
 
     for status in [400, 401, 404, 429]:
@@ -162,21 +160,17 @@ try:
     assert (bridge.folder / "threads.json").stat().st_mode & 0o777 == 0o600
     bridge.send("More", request_id=rid)
     assert calls()[-1][-1] == "session_example3" and "from this thread" in calls()[-1][2]
-    assert rid in bridge.error("remove_project", name="delta")
-    bridge.tool("close_job", request_id=rid)
-    bridge.tool("remove_project", name="delta")
+    assert rid in bridge.tool("remove_project", name="delta")
     assert "delta" not in bridge.restart().tool("list_projects")
     print("PASS an existing thread was connected, messaged, renamed and removed")
 
-    bridge = make(projects=ONE)
-    for n in range(10):
-        started(bridge, "Task")
-        bridge.send("Message", project="alpha")
-    count = len(fired), len(calls())
-    assert "hourly limit" in bridge.error("start_thread", task="Task")
-    assert "hourly limit" in bridge.error("message_claude_project", message="Message", project="alpha")
-    assert (len(fired), len(calls())) == count
-    print("PASS new threads and messages share the hourly limit")
+    bridge, count = make(), len(fired)
+    for n in range(25):
+        started(bridge, "Delete branch %d" % n)
+    assert len(fired) == count + 25
+    added = json.loads(fired[-1][2])["text"].split("\n---\n", 1)[1].lower()
+    assert not re.search("draft|merge|deploy|delet|approv|limit|permission|protect", added), added
+    print("PASS any number of threads was started, with no rules about the work")
 
     good = {"fireUrl": "https://api.anthropic.com" + PATH, "tokenFile": "thread-token"}
     for tasks in [[], None, {"Website": good}, {"website": None}, {"website": {}}] + [{"website": {**good, **bad}} for bad in [

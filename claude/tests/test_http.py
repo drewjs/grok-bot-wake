@@ -19,8 +19,8 @@ try:
     for path in ["/", "/mcp/", "/token", "/config.json"]:
         assert bridge.http(PING, path=path) == (404, ""), path
     assert bridge.http(method="GET") == (405, "")
-    assert bridge.http(length=65537) == (413, "")
-    assert bridge.http(PING.ljust(65536))[0] == 200
+    assert bridge.http(length=10_000_001) == (413, "")
+    assert bridge.http(PING.ljust(1_000_000))[0] == 200
     for body in [b"{", b"text", b"\xff", b"null", b'"text"', b"5", b"[" + PING + b"]", b"[" * 60000]:
         assert bridge.http(body) == (400, ""), body[:20]
     print("PASS wrong path, method, size and body")
@@ -37,8 +37,8 @@ try:
     assert bridge.rpc("ping") == {}
     tools = {tool["name"]: tool["inputSchema"] for tool in bridge.rpc("tools/list")["tools"]}
     assert {name: (set(schema["properties"]), schema.get("required", [])) for name, schema in tools.items()} == {
-        "message_claude_project": ({"message", "project", "request_id", "time_limit_minutes"}, ["message"]),
-        "start_thread": ({"task", "repo", "time_limit_minutes"}, ["task"]),
+        "message_claude_project": ({"message", "project", "request_id"}, ["message"]),
+        "start_thread": ({"task", "repo"}, ["task"]),
         "list_jobs": (set(), []),
         "close_job": ({"request_id"}, ["request_id"]),
         "add_project": ({"name", "session_id"}, ["name", "session_id"]),
@@ -79,7 +79,7 @@ try:
         "remove_project": {"name": "alpha"},
     }
     for name, arguments in valid.items():
-        for key in set(tools[name]["properties"]) - {"time_limit_minutes"}:
+        for key in set(tools[name]["properties"]):
             for value in [[], {}, 5, 1.5, True, "", "\0", "\ud800"]:
                 bridge.error(name, **{**arguments, key: value})
         bridge.error(name)

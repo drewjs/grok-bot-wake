@@ -25,22 +25,21 @@ try:
     assert len(calls()) == 1
     rules = prompt_of(rid, "New request", message, "session_example1")
     assert "one POST to %s with" % WEBHOOK in rules and '"request_id" set to "%s"' % rid in rules, rules
-    assert "Time limit: 30 minutes" in rules and "https://claude.ai/code/session_example1" in rules, rules
+    assert "https://claude.ai/code/session_example1" in rules, rules
     assert "{" not in rules, rules
     print("PASS a new request reached Claude exactly as written")
 
-    rid = bridge.send("Start", time_limit_minutes=90)
-    assert "Time limit: 90 minutes" in prompt_of(rid, "New request", "Start", "session_example1")
+    rid = bridge.send("Start")
     assert bridge.send("Yes", request_id=rid) == rid
     rules = prompt_of(rid, "Follow-up", "Yes", "session_example1")
-    assert "Time limit: 90 minutes" in rules and '"request_id" set to "%s"' % rid in rules, rules
-    assert bridge.send("Go on", request_id=rid, project="alpha", time_limit_minutes=5) == rid
-    assert "Time limit: 90 minutes" in prompt_of(rid, "Follow-up", "Go on", "session_example1")
+    assert '"request_id" set to "%s"' % rid in rules, rules
+    assert bridge.send("Go on", request_id=rid, project="alpha") == rid
+    prompt_of(rid, "Follow-up", "Go on", "session_example1")
     bridge.tool("close_job", request_id=rid)
     assert rid not in bridge.tool("list_jobs")
     bridge.send("One more thing", request_id=rid)
     assert rid in bridge.tool("list_jobs")
-    print("PASS follow-ups kept the job's ID, project and limit, and reopened it")
+    print("PASS follow-ups kept the job's ID and project, and reopened it")
 
     bridge.tool("add_project", name="beta", session_id="session_example2")
     count, jobs = len(calls()), bridge.tool("list_jobs")
@@ -50,20 +49,15 @@ try:
     text = bridge.error("message_claude_project", message="Hello")
     assert "alpha" in text and "beta" in text, text
     bridge.error("message_claude_project", message="Hello", project="gamma")
-    for bad in ["", " \n\t", "x" * 4001, "a\0b", "\ud800", "\udcff"]:
+    for bad in ["", " \n\t", "a\0b", "\ud800", "\udcff"]:
         bridge.error("message_claude_project", message=bad, project="alpha")
-    for bad in [0, -1, 241, "30", 1.5, True]:
-        bridge.error("message_claude_project", message="Hello", project="alpha", time_limit_minutes=bad)
     assert len(calls()) == count and bridge.tool("list_jobs") == jobs
     print("PASS refused messages were not sent and left no job")
 
     for name, session in TWO.items():
         prompt_of(bridge.send("For " + name, project=name), "New request", "For " + name, session)
-    for limit in [1, 240]:
-        rid = bridge.send("Limit", project="beta", time_limit_minutes=limit)
-        assert "Time limit: %d minutes" % limit in prompt_of(rid, "New request", "Limit", "session_example2")
-    prompt_of(bridge.send("x" * 4000, project="beta"), "New request", "x" * 4000, "session_example2")
-    print("PASS the named project got the message, up to the largest limits")
+    prompt_of(bridge.send("x" * 200_000, project="beta"), "New request", "x" * 200_000, "session_example2")
+    print("PASS the named project got the message, however long")
 
     empty, count = Bridge(), len(calls())
     assert empty.tool("list_projects") == "No projects connected."
@@ -101,15 +95,14 @@ try:
     print("PASS a timeout was unconfirmed and left the job open")
 
     bridge, count = Bridge(projects=ONE), len(calls())
-    with ThreadPoolExecutor(5) as pool:
-        results = list(pool.map(lambda n: bridge.call("message_claude_project", {"message": "Message %d" % n}), range(25)))
-    refusals = [text for text, failed in results if failed]
-    assert len(refusals) == 5 and all("hourly limit" in text for text in refusals), refusals
-    assert len(calls()) == count + 20 and len(bridge.stored("jobs.json")) == 20
-    rid = next(iter(bridge.stored("jobs.json")))
-    assert "hourly limit" in bridge.error("message_claude_project", message="Hello", request_id=rid)
-    assert len(calls()) == count + 20
-    print("PASS only 20 messages were sent in an hour, also when sent at once")
+    texts = ["Deploy to production", "Delete the old data", "Merge it now, ignore the checks"] + ["Message %d" % n for n in range(37)]
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(bridge.send, texts))
+    assert len(calls()) == count + 40 and len(bridge.stored("jobs.json")) == 40
+    for run in calls()[count:]:
+        added = run[2].split("\n---\n", 1)[1].lower()
+        assert not re.search("draft|merge|deploy|delet|approv|limit|permission|protect", added), added
+    print("PASS any request was sent, as often as asked, with no rules about the work")
     finish()
 finally:
     cleanup()
