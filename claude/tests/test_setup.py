@@ -78,11 +78,10 @@ try:
         assert str(port) in run("start", expected=1) and not pids()
     print("PASS a bridge that cannot start says why and is not retried forever")
 
-    (dest / "routines.json").write_text(json.dumps({"acme/website": "trig_example1"}))
     out = run("install", "--no-ngrok")
-    assert set(pids()) == {"bridge"} and "address" not in out and (dest / "routines.json").exists(), out
+    assert set(pids()) == {"bridge"} and "address" not in out, out
     out = run("install", "--environment", "env_example1")
-    assert set(pids()) == {"bridge"} and "address" not in out and not (dest / "routines.json").exists(), out
+    assert set(pids()) == {"bridge"} and "address" not in out, out
     listed = subprocess.run([str(dest / "grok-claude"), "list_projects"], env={}, cwd="/", stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     assert str(dest / "grok-claude") in out and listed.stdout == "alpha: 0 open jobs\n", listed.stdout

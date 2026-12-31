@@ -19,20 +19,29 @@ try:
     tunnel = subprocess.Popen([str(ngrok), "http", str(port)], stdout=subprocess.DEVNULL)
     run("stop")
     out = talk(answers=[("1 or 2", "3"), ("Please answer 1 or 2", "1"), ("Webhook", "nonsense"), ("starts with https", ""),
-                        ("env_... ID", ""), ("log in", "maybe"), ("Please answer y or n", "n"), ("Replace it", "")])
+                        ("type skip", "skip"), ("log in", "maybe"), ("Please answer y or n", "n"), ("Replace it", "")])
     tunnel.wait(timeout=10)
     assert set(pids()) == {"bridge", "tunnel"} and "Skipped" in out and "Start at login: off" in out, out
     assert "Add a custom connector" in out and "copy-key" in out and "claude-bridge" not in out and token.strip() not in out, out
     (home / ".claude").mkdir()
     (home / ".claude" / "settings.json").write_text(json.dumps({"remote": {"defaultEnvironmentId": "env_picked1"}}))
-    out = talk(answers=[("1 or 2", "2"), ("Webhook", ""), ("env_... ID", ""), ("log in", "n")])
+    out = talk(answers=[("1 or 2", "2"), ("Webhook", ""), ("type skip", ""), ("log in", "n")])
     settings = json.loads((dest / "config.json").read_text())
     assert settings["environmentId"] == "env_picked1" and settings["webhookUrl"] == WEBHOOK and not settings["ngrokCommand"]
     assert set(pids()) == {"bridge"} and "run '%s' and no other" % (dest / "grok-claude") in out and "custom connector" not in out, out
+    assert WEBHOOK not in out and "claude-wake with" not in out, out
+    out = talk(answers=[("1 or 2", ""), ("Webhook", ""), ("new threads:", ""), ("log in", "n")])
+    assert json.loads((dest / "config.json").read_text()) == settings and "/remote-env" not in out, out
     before = (dest / "config.json").read_bytes()
     assert "Nothing was changed" in talk(answers=[("1 or 2", "\x04")], expected=1)
     assert (dest / "config.json").read_bytes() == before and set(pids()) == {"bridge"}
     print("PASS the guided setup asked, checked the answers and showed the next steps")
+
+    (dest / "config.json").unlink()
+    out = talk(*options[:2], *options[4:], answers=[("1 or 2", "2"), ("Webhook URL from", WEBHOOK), ("type skip", ""), ("log in", "n")])
+    assert out.index("claude-wake with a webhook") < out.index("Webhook URL from") < out.index("host: example.com") < out.index("/remote-env"), out
+    assert "not a scheduled task in Claude" in out and "Always include the request_id" in out
+    print("PASS a new owner was guided through the routine, the key and the environment")
 
     broken = ngrok.with_name("ngrok-broken")
     broken.write_text("#!/bin/sh\necho 'not authenticated ERR_NGROK_4018'\nsleep 600\n")

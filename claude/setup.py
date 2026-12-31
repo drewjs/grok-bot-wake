@@ -13,6 +13,33 @@ COMMAND = "grok-claude"  # what a Grok Bot on this Mac runs without a tunnel
 WEBHOOK = r"https://[A-Za-z0-9./_-]+"
 ENVIRONMENT = r"env_[A-Za-z0-9]{1,64}"
 
+ROUTINE_STEPS = """
+Claude's answers come back to Grok Bot through a routine in Grok Bot. This is not a scheduled task in Claude.
+Paste this to your Grok Bot:
+
+Create a routine named claude-wake with a webhook trigger. If you already have it, keep its webhook and only
+update its prompt. Use exactly this prompt:
+---
+Call WakeParent to wake the main conversation with this update from Claude. It belongs to the job with the same request_id.
+
+- STATUS: update the job's status line.
+- QUESTION: if you can answer it from what I've already told you, reply with message_claude_project and the same request_id, and tell me what you answered. Otherwise ask me.
+- RESULT or FAILED: tell me the outcome, call close_job, and continue with any next step I already asked for.
+
+Always include the request_id and thread_url.
+---
+Do not post its key in the chat.
+
+Then open the claude-wake routine in Grok Bot. It shows a webhook URL and a webhook key.
+"""
+SECRET_STEPS = """
+Give the webhook key to Claude, so that its threads can report back. Do not paste it here.
+  1. Open https://claude.ai/code and edit the cloud environment that your threads should use.
+  2. Open Network secrets and choose Add secret.
+  3. Website or host: {host}. Type: Bearer or Token. Paste the webhook key, and save.
+"""
+ENVIRONMENT_STEPS = """
+Which cloud environment is that? In Claude Code in a terminal, type /remote-env and pick it."""
 CONNECTOR_STEPS = """
 Connect Grok Bot:
   1. In the Grok Bot desktop app, open Connect apps and choose Add a custom connector.
@@ -230,11 +257,11 @@ def start(autostart):
         job.start(autostart)
 
 
-def ask(question, default=None, pattern=None, hint=""):
+def ask(question, default=None, pattern=None, hint="", shown=None):
     """Ask at the terminal. Return keeps the default."""
     while True:
         try:
-            answer = input(f"{question}{f' [{default}]' if default else ''} ").strip() or default or ""
+            answer = input(f"{question}{f' [{shown or default}]' if default else ''} ").strip() or default or ""
         except (EOFError, KeyboardInterrupt):
             print()
             fail("Stopped. Nothing was changed.")
@@ -270,14 +297,25 @@ def guide(config):
         else:
             args.no_ngrok = True
     if args.webhook is None:
-        args.webhook = ask("Webhook URL of the Grok Bot routine, without the key:", config.get("webhookUrl"), WEBHOOK,
-                           "It starts with https:// and has no key in it.")
+        current = config.get("webhookUrl")
+        if not current:
+            print(ROUTINE_STEPS)
+        args.webhook = ask("Webhook URL from Grok Bot's claude-wake routine:", current, WEBHOOK,
+                           "It starts with https:// and has no key in it.", shown=current and "keep the saved one")
+        if not current:
+            print(SECRET_STEPS.format(host=args.webhook.split("/")[2]))
     if args.environment is None:
-        print("New threads run in a Claude cloud environment. Use the one that holds your Grok webhook key.\n"
-              "To look up its ID, pick it with /remote-env in Claude Code, then run install again.")
-        args.environment = ask("Its env_... ID, or Return to skip:", config.get("environmentId") or default_environment(), f"({ENVIRONMENT})?",
-                               "It starts with env_.") or None
+        current = config.get("environmentId")
+        if not current:
+            print(ENVIRONMENT_STEPS)
+        args.environment = ask("Press Return when it is picked, paste its env_... ID, or type skip:" if not current else
+                               "Claude cloud environment for new threads:", current, f"({ENVIRONMENT}|skip)?",
+                               "It starts with env_.", shown=current and "keep the saved one")
         if not args.environment:
+            args.environment = default_environment()
+            print(f"Using {args.environment}." if args.environment else "No picked environment was found.")
+        if args.environment in (None, "skip"):
+            args.environment = None
             print("Skipped. Projects work, but new threads need it. Run install again to add it.")
     if args.autostart is None:
         args.autostart = yes("Start the bridge when you log in?", True)
@@ -341,8 +379,6 @@ def install():
     save(DIR / COMMAND, f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n'.encode())
     os.chmod(DIR / COMMAND, 0o700)
     stop()  # before the settings change, because the port or the tunnel may differ
-    if config.get("environmentId") != load_config().get("environmentId") and (DIR / "routines.json").exists():
-        (DIR / "routines.json").unlink()  # those routines start threads in the old environment
     save(DIR / "config.json", (json.dumps(config, indent=2) + "\n").encode())
     start(autostart)
     status(steps=True)

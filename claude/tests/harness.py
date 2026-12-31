@@ -76,7 +76,16 @@ def answer(here, argv):
             path.write_text(json.dumps(known + [made]))
             result({"status": 200, "json": json.dumps({"trigger": made})})
         elif request["trigger_id"] in [r["id"] for r in known]:
-            result({"status": 200, "json": json.dumps({"session_id": "cse_example9"})})
+            [mine] = [r for r in known if r["id"] == request["trigger_id"]]
+            if request["action"] == "update":
+                mine.update(request["body"])
+                path.write_text(json.dumps(known))
+            moved = here / "move after run"
+            answer = {"session_id": "cse_example9", "trigger": mine}
+            if request["action"] == "run" and moved.exists():  # another bridge changed the repo just before
+                answer = {"session_id": "cse_wrong", "trigger": {**mine, "job_config": json.loads(moved.read_text())}}
+                moved.unlink()
+            result({"status": 200, "json": json.dumps(answer)})
         else:
             result({"status": 404, "json": json.dumps({"error": {"message": "Trigger not found"}})})
     time.sleep(20)  # the server must not wait for the end

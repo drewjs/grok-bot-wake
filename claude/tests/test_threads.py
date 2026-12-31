@@ -61,33 +61,58 @@ try:
                  "https://github.com/acme/website.git", "https://github.com/acme/website/"]:
         count = len(asked())
         assert "repo=acme/website " in started(bridge, "Hello", name)[1] and actions(count) == ["run"], name
-    (bridge.folder / "routines.json").unlink()
+    (bridge.folder / "routine.json").unlink()
     bridge, count = bridge.restart(), len(asked())
     started(bridge, "Hello")
-    assert actions(count) == ["list", "run"] and len(routines()) == 1
+    assert actions(count) == ["list", "update", "run"] and len(routines()) == 1
     bridge, count = bridge.restart(), len(asked())
     started(bridge, "Hello")
-    assert actions(count) == ["run"] and (bridge.folder / "routines.json").stat().st_mode & 0o777 == 0o600
-    print("PASS a repo's routine was reused, under any form of its name")
+    assert actions(count) == ["run"] and (bridge.folder / "routine.json").stat().st_mode & 0o777 == 0o600
+    count = len(asked())
+    started(bridge, "Hello", "acme/api")
+    started(bridge, "Hello", "acme/website")
+    assert actions(count) == ["update", "run"] * 2 and len(routines()) == 1
+    print("PASS one routine served every repo, under any form of its name")
 
-    count = len(routines())
-    threads = [threading.Thread(target=started, args=(bridge, "Hello", "acme/api")) for _ in range(4)]
+    def repo_of(routine):
+        return routine["job_config"]["ccr"]["session_context"]["sources"][0]["git_repository"]["url"].split("github.com/")[1]
+    count, texts = len(asked()), []
+    repos = ["acme/api", "acme/website", "acme/shop"] * 2
+    threads = [threading.Thread(target=lambda r=r: texts.append((r, started(bridge, "Hello", r)[1]))) for r in repos]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    assert len(routines()) == count + 1 and bridge.tool("list_jobs").count("[acme/api]") == 4
-    print("PASS starting several threads at once in a new repo made one routine")
+    assert len(texts) == 6 and all("repo=%s " % r in text for r, text in texts), texts
+    aimed, ran = None, []
+    for request, _ in asked()[count:]:
+        if request["action"] == "update":
+            aimed = repo_of(request["body"])
+        else:
+            ran.append(aimed or "acme/website")
+    assert sorted(ran) == sorted(repos) and len(routines()) == 1, ran
+    print("PASS starting threads in several repos at once put each one in its own repo")
 
-    for change in [{"enabled": False}, {"name": "grok-bot: acme/other"}, {"job_config": {}}, {"job_config": None}]:
-        (tmp / "routines").write_text(json.dumps([{**made, **change}]))
-        started(make(), "Hello")
-        assert len(routines()) == 2, change
+    started(bridge, "Hello")
+    (tmp / "move after run").write_text(json.dumps({"ccr": {**where, "session_context": {"sources": []}}}))
+    count, sent = len(asked()), len(calls())
+    started(bridge, "Hello")
+    assert actions(count) == ["run", "update", "run"] and [c[-1] for c in calls()[sent:]] == ["session_example9"]
+    print("PASS a thread in the wrong repo never got the task")
+
     (tmp / "routines").write_text("[]")
     count = len(asked())
     started(bridge, "Hello")
-    assert actions(count) == ["run", "list", "create", "run"] and len(routines()) == 1
-    print("PASS a deleted or changed routine was replaced")
+    assert actions(count) == ["run", "update", "create", "run"] and len(routines()) == 1, actions(count)
+    other = Bridge(environmentId="env_example2")
+    started(other, "Hello")
+    assert len(routines()) == 1 and routines()[0]["job_config"]["ccr"]["environment_id"] == "env_example2"
+    folder = other.folder
+    other.stop()
+    (folder / "config.json").write_text(json.dumps(config(environmentId="env_example3")))
+    started(Bridge(folder=folder), "Hello")
+    assert routines()[0]["job_config"]["ccr"]["environment_id"] == "env_example3"
+    print("PASS a deleted routine was replaced, and a new environment was used")
 
     count, sent = len(asked()), len(calls())
     for repo in [None, "", 5, ["acme/website"], "other", "acme/", "a/b/c", "acme/we bsite", "https://example.com/acme/website"]:
@@ -102,11 +127,10 @@ try:
     def error(status, message="Some detail"):
         return {"status": status, "json": json.dumps({"error": {"message": message}})}
     refusals = {"no call": "Not logged in", "denied": "needs your approval"}
-    for action in ["list", "create", "run"]:
+    for action in ["list", "create", "update", "run"]:
         for how, said in [*refusals.items(), (error(400), "HTTP 400 Some detail"), (error(429), "HTTP 429")]:
             fault(**{action: how})
-            if action != "run":
-                (tmp / "routines").write_text("[]")
+            (tmp / "routines").write_text("[]" if action != "update" else json.dumps([{**made, "id": "trig_example1"}]))
             sent, fresh = len(calls()), make()
             text = fresh.error("start_thread", task="Hello", repo="acme/website")
             assert "start failed" in text and said in text and "unconfirmed" not in text, (action, how, text)
@@ -176,8 +200,8 @@ try:
         assert "environmentId" in refused(make_folder({"config.json": config(environmentId=bad)})), bad
     for bad in [0, "90", None]:
         assert "startTimeoutSeconds" in refused(make_folder({"config.json": config(startTimeoutSeconds=bad)})), bad
-    for bad in [[], {"website": "trig_example1"}, {"acme/website": "example1"}, {"acme/website": None}]:
-        assert "routines.json" in refused(make_folder({"config.json": config(), "routines.json": bad})), bad
+    for bad in [[], {"id": "example1"}, {"repo": "acme/website"}]:
+        assert "routine.json" in refused(make_folder({"config.json": config(), "routine.json": bad})), bad
     assert "threads.json" in refused(make_folder({"config.json": config(), "projects.json": ONE, "threads.json": ONE}))
     Bridge(threadTasks={"website": {}})  # a setting from an older version
     print("PASS wrong thread settings were refused")

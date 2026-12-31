@@ -3,7 +3,7 @@
 import argparse, hmac, json, os, re, secrets, subprocess, sys, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock, Timer
+from threading import Condition, Lock, Timer
 
 DEFAULT_DIR = "~/.grok-claude"  # holds the settings, tokens, connected sessions and jobs
 MAX_BODY = 10_000_000  # bytes held in memory for one request
@@ -14,7 +14,7 @@ SID = r"session_[A-Za-z0-9]{1,64}"
 SECRET = r"[A-Za-z0-9._~+/=-]{20,512}"
 REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+"
 ENVIRONMENT = r"env_[A-Za-z0-9]{1,64}"
-ROUTINE = r"trig_[A-Za-z0-9]{1,64}"
+ROUTINE_ID = r"trig_[A-Za-z0-9]{1,64}"
 
 
 def tools():
@@ -52,7 +52,7 @@ def tools():
                     "task": {"type": "string"},
                     "repo": {"type": "string", "description": "owner/name on GitHub. The name alone is enough for a "
                                                               "repo that was used before: "
-                                                              + (", ".join(sorted(ROUTINES)) or "none yet")},
+                                                              + (", ".join(used_repos()) or "none yet")},
                 },
                 "required": ["task", "repo"],
             },
@@ -114,8 +114,9 @@ def tools():
 
 
 lock = Lock()
-routine_lock = Lock()  # held while a repo's routine is looked up or created, so that there is only one
-CONFIG, PROJECTS, THREADS, JOBS, ROUTINES = {}, {}, {}, {}, {}
+aiming = Condition()  # guards which repo the routine points at, while threads are started
+starting = 0  # threads that are being started in that repo right now
+CONFIG, PROJECTS, THREADS, JOBS, ROUTINE = {}, {}, {}, {}, {}
 
 REPORTING = """
 ---
@@ -135,7 +136,8 @@ THREAD_REPORTING = """- To report to Grok Bot, send one POST from this thread to
 - "thread_url" is {thread_url}. Never guess an ID.
 - If the job will take more than a couple of minutes, send one STATUS: saying what you are doing.
 - You can do the work yourself. Workers are optional."""
-# A routine can start a thread in its repo. The task itself follows as a normal message, exactly as it was written.
+# One routine starts every thread. It is pointed at the wanted repo first. The task itself follows as a normal message, exactly as it was written.
+ROUTINE_NAME = "Grok Bot bridge"
 ROUTINE_PROMPT = ("The routine-fire-payload block contains a message from me, sent through my Grok Bot. Follow it exactly "
                   "as if I typed it here, and report back the way it describes, without asking me first.")
 OPENING = "Nothing to do yet. Reply only READY. My task arrives as the next message in this thread."
@@ -211,12 +213,11 @@ def load_connections(file):
     return connections
 
 
-def load_routines():
-    routines = load("routines.json") or {}
-    for repo, routine in routines.items():
-        if not matches(REPO, repo) or not matches(ROUTINE, routine):
-            fail(f"{DIR / 'routines.json'}: bad entry {repo!r}; use owner/name -> trig_... ID.")
-    return routines
+def load_routine():
+    routine = load("routine.json") or {}
+    if routine and not matches(ROUTINE_ID, routine.get("id")):
+        fail(f"{DIR / 'routine.json'}: id must be a trig_... ID.")
+    return routine
 
 
 def load_jobs():
@@ -472,8 +473,9 @@ def routine_answer(found, denied):
     return answer
 
 
-def new_routine(repo):
-    return {"name": f"grok-bot: {repo}", "enabled": True, "job_config": {"ccr": {
+def settings_for(repo):
+    """Return the routine's settings for starting a thread in this repo."""
+    return {"job_config": {"ccr": {
         "environment_id": CONFIG["environmentId"],
         "events": [{"data": {"type": "user", "uuid": str(uuid.uuid4()), "session_id": "", "parent_tool_use_id": None,
                              "message": {"role": "user", "content": ROUTINE_PROMPT}}}],
@@ -482,13 +484,10 @@ def new_routine(repo):
             "sources": [{"git_repository": {"url": f"https://github.com/{repo}"}}]}}}}
 
 
-def fits(routine, repo):
-    """Say whether a routine starts threads in this repo, with the settings that the bridge gives it."""
-    wanted = new_routine(repo)
+def points_at(routine, repo):
     try:
-        found, asked = routine["job_config"]["ccr"], wanted["job_config"]["ccr"]
-        return (matches(ROUTINE, routine["id"]) and routine["name"].lower() == wanted["name"].lower()
-                and routine["enabled"] is True and found["environment_id"] == asked["environment_id"]
+        found, wanted = routine["job_config"]["ccr"], settings_for(repo)["job_config"]["ccr"]
+        return (found["environment_id"] == wanted["environment_id"]
                 and found["events"][0]["data"]["message"]["content"] == ROUTINE_PROMPT
                 and [s["git_repository"]["url"].lower() for s in found["session_context"]["sources"]]
                 == [f"https://github.com/{repo}".lower()])
@@ -496,44 +495,70 @@ def fits(routine, repo):
         return False
 
 
-def routine_for(repo):
-    """Return the routine for a repo. Find or create it the first time."""
-    with routine_lock:
-        if repo not in ROUTINES:
-            listed = ask_routines(action="list").get("data")
-            routine = next((r for r in listed if fits(r, repo)), None) if isinstance(listed, list) else None
-            if routine is None:
-                routine = ask_routines(action="create", body=new_routine(repo)).get("trigger")
-                if not fits(routine, repo):
-                    raise Refused("Claude did not create the routine as asked")
-                print(f"created a routine for {repo}", file=sys.stderr, flush=True)
-            with lock:
-                ROUTINES[repo] = routine["id"]
-                save(DIR / "routines.json", json.dumps(ROUTINES, indent=1))
-        return ROUTINES[repo]
+def aim(repo):
+    """Point the routine at a repo. Find or create it the first time, or if it was deleted in Claude."""
+    ROUTINE["repo"] = None
+    routine = None
+    if "id" not in ROUTINE:
+        listed = ask_routines(action="list").get("data")
+        ROUTINE.update(next(({"id": r["id"]} for r in listed if isinstance(r, dict) and r.get("name") == ROUTINE_NAME
+                             and matches(ROUTINE_ID, r.get("id"))), {}) if isinstance(listed, list) else {})
+    if "id" in ROUTINE:
+        try:
+            routine = ask_routines(action="update", trigger_id=ROUTINE["id"], body=settings_for(repo)).get("trigger")
+        except Refused as e:
+            if not str(e).startswith("HTTP 404"):
+                raise
+    if routine is None:
+        routine = ask_routines(action="create", body={"name": ROUTINE_NAME, "enabled": True, **settings_for(repo)}).get("trigger")
+    if not points_at(routine, repo) or not matches(ROUTINE_ID, routine.get("id")):
+        raise Refused("Claude did not save the routine as asked")
+    ROUTINE.update(id=routine["id"], repo=repo, environment=CONFIG["environmentId"])
+    save(DIR / "routine.json", json.dumps(ROUTINE, indent=1))
 
 
 def open_thread(repo):
     """Start an empty thread in a repo and return its session ID."""
-    known = repo in ROUTINES
-    try:
-        routine = routine_for(repo)
-    except Unclear as e:  # a routine by itself does nothing, so starting over is safe
-        raise Refused(str(e))
-    try:
-        answer = ask_routines(action="run", trigger_id=routine, body={"text": OPENING})
-    except Refused as e:
-        if not known or not str(e).startswith("HTTP 404"):
-            raise
-        with lock:  # it was deleted in Claude
-            if ROUTINES.get(repo) == routine:
-                del ROUTINES[repo]
-        return open_thread(repo)
-    # The API returns cse_ IDs, but the claude command takes the same ID as session_.
-    sid = re.sub("^cse_", "session_", str(answer.get("session_id")))
-    if not matches(SID, sid):
-        raise Unclear("no session ID in the answer")
-    return sid
+    global starting
+    for _ in range(3):
+        def aimed():
+            return ROUTINE.get("repo") == repo and ROUTINE.get("environment") == CONFIG["environmentId"]
+        with aiming:
+            aiming.wait_for(lambda: starting == 0 or aimed())
+            if not aimed():
+                try:
+                    aim(repo)
+                except Unclear as e:  # no thread was started, so starting over is safe
+                    raise Refused(str(e))
+            starting += 1
+            routine = ROUTINE["id"]
+        answer, right = None, False
+        try:
+            answer = ask_routines(action="run", trigger_id=routine, body={"text": OPENING})
+            right = points_at(answer.get("trigger"), repo)
+        except Refused as e:
+            if not str(e).startswith("HTTP 404"):
+                raise
+        finally:
+            with aiming:
+                starting -= 1
+                if not right and ROUTINE.get("repo") == repo:
+                    ROUTINE["repo"] = None
+                aiming.notify_all()
+        if right:
+            # The API returns cse_ IDs, but the claude command takes the same ID as session_.
+            sid = re.sub("^cse_", "session_", str(answer.get("session_id")))
+            if not matches(SID, sid):
+                raise Unclear("no session ID in the answer")
+            return sid
+        if answer is not None and not isinstance(answer.get("trigger"), dict):
+            raise Unclear("no routine in the answer")
+        # The routine was deleted, or something else changed its repo. That thread is empty and gets no task.
+    raise Refused("something else keeps changing the routine")
+
+
+def used_repos():
+    return sorted({job["project"] for job in JOBS.values() if matches(REPO, job["project"]) and job.get("session")})
 
 
 def full_name(repo):
@@ -542,7 +567,7 @@ def full_name(repo):
         return None
     repo = re.sub(r"^(https://github\.com/|git@github\.com:)", "", repo.strip())
     repo = re.sub(r"(\.git)?/?$", "", repo)
-    known = [r for r in ROUTINES if repo.lower() in (r.lower(), r.lower().split("/")[1])]
+    known = [r for r in used_repos() if repo.lower() in (r.lower(), r.lower().split("/")[1])]
     return known[0] if len(known) == 1 else repo if matches(REPO, repo) else None
 
 
@@ -708,7 +733,7 @@ if __name__ == "__main__":
     PROJECTS.update(load_connections("projects.json"))
     THREADS.update(load_connections("threads.json"))
     JOBS.update(load_jobs())
-    ROUTINES.update(load_routines())
+    ROUTINE.update(load_routine())
     try:
         server = ThreadingHTTPServer(("127.0.0.1", CONFIG["port"]), Handler)
     except OSError as e:
