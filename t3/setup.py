@@ -892,16 +892,23 @@ def install():
     elif not config["fallback"] and not any(bot["repos"] or bot["projects"] for bot in config["bots"].values()):
         print("No bot owns anything yet, so nothing will be sent. Add a repo with update-bot, or choose a fallback with set-fallback.")
     failed = False
+    tested, untested = [], []
     for name, bot in config["bots"].items():
-        if not has_key(bot) and INTERACTIVE:
+        changed = not old  # an upgrade must not wake a bot whose URL and key are the same as before
+        if not has_key(bot) and INTERACTIVE:  # also after a new URL, because that deletes the key
             save_key(config, name)
+            changed = True
+        (tested if changed and has_key(bot) else untested).append(titled(name, bot))
         if has_key(bot):
-            failed = not test_webhook(config, name) or failed
+            if changed:
+                failed = not test_webhook(config, name) or failed
         else:
             print("The owner must now save the webhook key for %s in their own terminal:" % titled(name, bot))
             print("  " + command("set-key " + name))
             print("Then send a test notification:")
             print("  " + command("test " + name))
+    print("Tested: %s. Not tested: %s. To send one bot a test message: %s" % (
+        ", ".join(tested) or "none", ", ".join(untested) or "none", command("test NAME")))
     if failed:
         sys.exit(2)
     print("Check the watcher anytime with: " + command("status"))

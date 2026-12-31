@@ -39,7 +39,7 @@ try:
     assert "Run install" in cli("add-bot", "website", "--webhook", url + "/website", expected=1)
     assert config() == old
     out = cli("install")
-    assert "clear-fallback" in out and "Webhook accepted" in out, out
+    assert "clear-fallback" in out and "Tested: none. Not tested: default." in out and not requests, out
     assert config()["fallback"] == "default" and "webhookUrl" not in config() and "secretFile" not in config()
     assert (dest / "secret").read_text().strip() == GOOD
     watching("other")
@@ -91,6 +91,21 @@ try:
     cli("update-bot", "api", "--label", "")
     assert config() == before and watchers() == pid
     print("PASS labels name the bot as Grok Bot shows it")
+
+    count = len(requests)
+    out = cli("install")
+    assert "Tested: none. Not tested: default, website, api. To send one bot a test message: " in out and " test NAME" in out, out
+    assert "Webhook accepted" not in out and len(requests) == count
+    (dest / "secret-api").unlink()
+    out = cli("install")
+    assert "Tested: none." in out and "set-key api" in out and len(requests) == count, out
+    out = terminal("install", answers=[("Machine name:", ""), ("Start automatically at login?", ""),
+                                       ("Paste the webhook key", KEYS["/api"])])
+    assert "Tested: api. Not tested: default, website." in out, out
+    assert [path for path, _, _ in requests[count:]] == ["/api"]
+    assert config() == before
+    pid = watchers()
+    print("PASS an upgrade tested only the bot that got a key")
 
     wait_for(lambda: "bots loaded: default, website, api; fallback: default" in log())
     for name in ("website", "api", "notes", "other"):
