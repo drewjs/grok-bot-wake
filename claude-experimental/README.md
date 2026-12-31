@@ -45,9 +45,21 @@ A connector needs a tunnel even when Grok Bot is on the same Mac, because Grok B
 
 ## How it works
 
-1. Grok Bot calls the bridge, a small server on your Mac.
-2. The bridge uses your Claude Code sign-in to start a cloud thread, or to message one.
-3. The thread sends its report to the webhook of your `claude-wake` routine, which wakes Grok Bot.
+```mermaid
+sequenceDiagram
+    participant You
+    participant Grok as Grok Bot
+    participant Bridge as Bridge on your Mac
+    participant Claude as Claude thread or Project
+    You->>Grok: "Start a thread in acme/website"
+    Grok->>Bridge: through ngrok, or a command on this Mac
+    Bridge->>Claude: your message, unchanged
+    Claude-->>Grok: question, status, result, or failure
+    Grok-->>You: the outcome and a link to the thread
+```
+
+- The bridge is a small server on your Mac. It uses your Claude Code sign-in to start a cloud thread, or to message one.
+- Claude's answers do not pass through the bridge. They go straight to the webhook of your `claude-wake` routine, which wakes Grok Bot.
 
 The bridge creates one scheduled task in Claude, named `Grok Bot bridge`. It has no schedule. The bridge points it at the right repo before each start, so leave it alone.
 
