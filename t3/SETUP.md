@@ -272,13 +272,13 @@ git ls-remote --tags --refs --sort=-v:refname https://github.com/drewjs/grok-bot
 
 If `--version` is refused, the install is older than 0.0.1. If the versions match, or no tag is listed, there is nothing newer. Read the new entries in [CHANGELOG.md](../CHANGELOG.md) before upgrading.
 
-Tell the owner first: this restarts the watcher and sends a real test to every bot that has a key. Get a fresh copy of the repository, check out the newest tag, and run this from its folder:
+Tell the owner first: this restarts the watcher. It sends no test messages, so no bot is woken. Get a fresh copy of the repository, check out the newest tag, and run this from its folder:
 
 ```sh
 python3 -B t3/setup.py install --non-interactive
 ```
 
-It keeps the bots, keys, settings, and log. Do not pass a bot name or repos here. If the install is in a folder of its own, add `--dir /path`.
+It keeps the bots, keys, settings, and log. A bot is tested only if you give it a new webhook URL or key during the upgrade. If the owner wants to check a bot, run `grok-bot-wake test NAME` for that bot only. Do not pass a bot name or repos here. If the install is in a folder of its own, add `--dir /path`.
 
 **From `~/.t3-wake`.** Older versions used this folder. The same command moves everything to `~/.grok-bot-wake`, replaces an old login item, and removes the old files. No key has to be entered again. If the move fails, the old install is put back, and it is safe to run the command again. If both folders are in use, it changes nothing and says so. Ask the owner which one to keep, then uninstall the other with `python3 ~/.t3-wake/setup.py uninstall --delete-key` or `python3 ~/.grok-bot-wake/setup.py uninstall --delete-key`.
 

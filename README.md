@@ -170,7 +170,7 @@ If the command is not found, see [step 4 of the setup](t3/SETUP.md#4-install-wit
 
 ## Versions
 
-Each release has a git tag, such as `v0.1.0`, and an entry in [CHANGELOG.md](CHANGELOG.md). Nothing updates by itself. To check for a newer one, ask your agent to follow [Upgrade](t3/SETUP.md#upgrade).
+Each release has a git tag, such as `v0.1.0`, and an entry in [CHANGELOG.md](CHANGELOG.md). Nothing updates by itself. To check for a newer one, ask your agent to follow [Upgrade](t3/SETUP.md#upgrade). An upgrade does not send test messages to your bots.
 
 ## Uninstall
 

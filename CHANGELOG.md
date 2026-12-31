@@ -2,6 +2,10 @@
 
 Each version has a git tag with the same number, such as `v0.1.0`.
 
+## 0.1.1
+
+- An upgrade no longer sends a test message to every bot. `install` tests only a bot that is new, or that got a new webhook URL or key. To test one bot, use `grok-bot-wake test NAME`.
+
 ## 0.1.0
 
 Wake-ups are no longer lost when something goes wrong, and blocked sub-threads are reported.

@@ -89,10 +89,14 @@ try:
     out = cli("install", "--webhook", url + "/website")
     assert "Deleted the webhook key" in out and not (dest / "secret").exists()
     assert not any(path == "/website" for path, _, _ in requests)
+    count = len(requests)
+    out = terminal("install", "--webhook", url + "/hook", answers=[
+        ("Machine name:", ""), ("Start automatically at login?", ""), ("Paste the webhook key", GOOD)])
+    assert 'Tested: default "My Bot". Not tested: none.' in out and len(requests) == count + 1, out
     cli("install", "--webhook", "http://127.0.0.1:1")
     terminal("set-key", answers=[("Paste the webhook key", GOOD)])
     assert "Webhook unreachable" in cli("test", expected=2)
-    assert "Webhook unreachable" in cli("install", expected=2)
+    assert 'Not tested: default "My Bot".' in cli("install")
     cli("install", "--webhook", url + "/hook", "--machine", "renamed-machine", "--t3", str(fake))
     terminal("set-key", answers=[("Paste the webhook key", GOOD)])
     assert config()["machine"] == "renamed-machine"

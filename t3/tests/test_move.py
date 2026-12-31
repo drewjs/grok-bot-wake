@@ -66,7 +66,7 @@ try:
         assert "Run install to move it" in run(SETUP, "bots", expected=1)
         failed_move()
         out = run(SETUP, "install")
-        assert "Moved the installation" in out and "Webhook accepted" in out, out
+        assert "Moved the installation" in out and "Not tested: default." in out and not requests, out
         moved(["secret"])
         assert (new / "secret").read_text().strip() == GOOD
         assert (new / "watch.log").read_text().count("watcher started") == 3
