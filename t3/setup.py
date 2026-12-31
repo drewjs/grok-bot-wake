@@ -89,6 +89,7 @@ DIR = DIR.resolve()
 WATCH = DIR / "watch.py"
 CONFIG = DIR / "config.json"
 MANIFEST = DIR / "installed.json"
+STATE = DIR / "state.sqlite"
 DEFAULT_DIR = (Path.home() / ".grok-bot-wake").resolve()
 OLD_DIR = (Path.home() / ".t3-wake").resolve()  # the default folder before the tool was renamed
 AGENTS = Path.home() / "Library" / "LaunchAgents"
@@ -765,8 +766,8 @@ def write_install(config, auto, stale_key):
         (DIR / "watch.pid").unlink()
 
     installed_setup = DIR / "setup.py"
-    for p in [WATCH, CONFIG, installed_setup, DIR / "watch.pid", DIR / "watch.lock",
-              DIR / "watch.out", expand(config["logFile"])]:
+    for p in [WATCH, CONFIG, installed_setup, DIR / "watch.pid", DIR / "watch.lock", STATE,
+              DIR / "state.sqlite-journal", DIR / "watch.out", expand(config["logFile"])]:
         if not p.exists() or legacy or str(p) in owned:
             owned.add(str(p))
         elif p in (WATCH, CONFIG):
@@ -924,6 +925,7 @@ def status():
     if config:
         print("Machine: %s" % (config.get("machine") or socket.gethostname()))
         list_bots(config)
+    show_waiting()
     show_autostart()
     log = expand(config.get("logFile", str(DIR / "watch.log")))
     if log.exists():
@@ -932,6 +934,23 @@ def status():
             print("Recent log:")
             for line in lines:
                 print("  " + line)
+
+def show_waiting():
+    if not STATE.exists():
+        return
+    try:
+        conn = sqlite3.connect(STATE.as_uri() + "?mode=ro", uri=True, timeout=2)
+        try:
+            rows = conn.execute(
+                "SELECT bot, count(*), (SELECT result FROM deliveries WHERE bot = d.bot AND result IS NOT NULL "
+                "ORDER BY created DESC LIMIT 1) FROM deliveries d GROUP BY bot").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        print("Could not read what is waiting to be sent: %s" % e)
+        return
+    for bot, count, result in rows:
+        print("Waiting to be sent to %s: %d (last result: %s)" % (bot, count, result or "not tried yet"))
 
 def show_autostart():
     print("Start at login: " + ("on" if login_items() else "off"))
@@ -983,7 +1002,7 @@ def uninstall():
         note, digest = url_note(bot)
         if expand(bot["secretFile"]) in secrets and not delete_keys and note.parent == DIR:
             save(note, digest)
-    for item in manifest.get("files", []):
+    for item in manifest.get("files", []) + list(DIR.glob("state-damaged-*.sqlite*")):
         p = Path(item)
         try:
             resolved = p.resolve()

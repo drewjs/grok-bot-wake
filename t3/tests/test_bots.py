@@ -20,19 +20,7 @@ def project(pid, title, remote=None):
     return folder
 
 def finish(tid, pid):
-    now = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 2)) + ".000Z"
-    current = json.loads(threads.read_text())
-    current.append(dict(threadId=tid, projectId=pid, title=tid, status="completed",
-                        latestRunId="r-" + tid, createdAt=now, updatedAt=now))
-    temporary = threads.with_suffix(".tmp")
-    temporary.write_text(json.dumps(current))
-    temporary.replace(threads)
-
-def log():
-    return (dest / "watch.log").read_text()
-
-def received(tid):
-    return [path for path, _, data in requests if data.get("threadId") == tid]
+    put_thread(tid, projectId=pid)
 
 try:
     website = project("website", "Marketing", "git@github.com:Acme/Website.git")
@@ -44,7 +32,7 @@ try:
     old = config()
     bot = old.pop("bots")["default"]
     old.pop("fallback")
-    old["pollSeconds"] = 0.5
+    old["pollSeconds"] = old["retrySeconds"] = 0.5
     old.update(webhookUrl=bot["webhookUrl"], secretFile=bot["secretFile"])
     cli("stop")
     (dest / "config.json").write_text(json.dumps(old))
@@ -132,7 +120,8 @@ try:
     assert "bot=api -> HTTP 500" not in log()
     wait_for(lambda: log().count("bot=api -> HTTP 500") == 2)
     delays.clear()
-    assert received("slow-1") == received("slow-2") == ["/api"]
+    wait_for(lambda: all("thread=%s status=completed bot=api -> HTTP 200" % tid in log() for tid in ("slow-1", "slow-2")))
+    assert set(received("slow-1") + received("slow-2")) == {"/api"}
     print("PASS a slow, failing webhook did not delay another bot or lose events")
 
     git_config = website / ".git" / "config"
@@ -150,12 +139,15 @@ try:
     assert "Deleted the webhook key" in out and not (dest / "secret-website").exists()
     wait_for(lambda: log().count("bots loaded") > loads)
     finish("no-key", "website")
-    wait_for(lambda: "thread=no-key status=completed bot=website -> skipped (no secret file yet)" in log())
+    wait_for(lambda: "thread=no-key status=completed bot=website -> skipped (no secret file yet), will retry" in log())
     cli("remove-bot", "api")
     assert not (dest / "secret-api").exists() and list(config()["bots"]) == ["default", "website"]
     assert all(key == KEYS[path] for path, key, _ in requests), "A key was sent to another bot's URL"
     assert not any(key in log() + (dest / "watch.out").read_text() for key in KEYS.values())
-    print("PASS keys only went to their own bot")
+    cli("remove-bot", "website")
+    wait_for(lambda: "thread=no-key status=completed bot=website -> skipped (bot was removed)" in log())
+    assert received("no-key") == [] and "Waiting to be sent" not in cli("status")
+    print("PASS keys only went to their own bot, and a removed bot's event was dropped")
 
     count = len(requests)
     cli("set-fallback", "default")

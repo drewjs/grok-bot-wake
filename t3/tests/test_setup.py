@@ -63,7 +63,9 @@ try:
         latestRunId="r1", createdAt=now, updatedAt=now, content="PRIVATE THREAD CONTENT")]))
     wait_for(lambda: any(e.get("threadId") == "t1" for e in events))
     event = next(e for e in events if e.get("threadId") == "t1")
-    assert set(event) == {"threadId", "title", "status", "eventTime", "machine", "project", "repo"}
+    assert set(event) == {"eventId", "threadId", "title", "status", "eventTime", "machine", "project", "repo",
+                          "parentThreadId", "parentTitle"}
+    assert event["eventId"] and event["parentThreadId"] is event["parentTitle"] is None
     assert event["project"] == "Project" and event["repo"] is None
     assert event["machine"] == "test-machine"
     print("PASS thread notification contains only allowed metadata")

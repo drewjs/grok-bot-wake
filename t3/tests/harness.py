@@ -10,6 +10,7 @@ KEYS = {"/hook": GOOD, "/website": "dummy_website_key_1234567890", "/api": "dumm
 events = []
 requests = []  # every (path, key, payload), accepted or not
 delays = {}  # path -> seconds to wait before failing with HTTP 500
+refused = set()  # ids of threads whose events fail with HTTP 500
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -23,8 +24,8 @@ class Handler(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         key = self.headers.get("Authorization", "")[len("Bearer "):]
         requests.append((self.path, key, data))
-        if self.path in delays:
-            time.sleep(delays[self.path])
+        if self.path in delays or data.get("threadId") in refused:
+            time.sleep(delays.get(self.path, 0))
             self.send_response(500)
             self.end_headers()
             return
@@ -160,8 +161,42 @@ def watching(project):
     """Wait until the current watcher, not an earlier one, has seen a project."""
     wait_for(lambda: "baseline project=" + project in (dest / "watch.log").read_text().rsplit("watcher started", 1)[1])
 
+def log():
+    return (dest / "watch.log").read_text()
+
+def received(tid):
+    return [path for path, _, data in requests if data.get("threadId") == tid]
+
+def stamp(seconds=0):
+    """A time in T3's format, this many seconds from now."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + seconds)) + ".000Z"
+
+def put_thread(tid, status="completed", run="r1", **more):
+    """Add a thread to the fake T3's list, or change it."""
+    current = {t["threadId"]: t for t in json.loads(threads.read_text())}
+    current[tid] = dict(dict(projectId="p1", title=tid, createdAt=stamp(2)), **current.get(tid, {}))
+    current[tid].update(dict(threadId=tid, status=status, latestRunId=run, updatedAt=stamp(2), waitingForInput=False), **more)
+    temporary = threads.with_suffix(".tmp")
+    temporary.write_text(json.dumps(list(current.values())))
+    temporary.replace(threads)
+
 def config():
     return json.loads((dest / "config.json").read_text())
+
+def configure(**values):
+    """Change settings that the watcher reads when it starts."""
+    cli("stop")
+    (dest / "config.json").write_text(json.dumps(dict(config(), **values)))
+    cli("start")
+    watching("p1")
+
+def sql(path, statement, *values):
+    conn = sqlite3.connect(str(path), timeout=5)
+    try:
+        with conn:
+            return conn.execute(statement, values).fetchall()
+    finally:
+        conn.close()
 
 def cleanup():
     for label in loaded():
