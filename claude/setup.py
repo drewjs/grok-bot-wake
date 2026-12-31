@@ -9,7 +9,28 @@ SOURCE = Path(__file__).resolve().parent
 DOMAIN = f"gui/{os.getuid()}"
 AGENTS = Path.home() / "Library" / "LaunchAgents"
 FILES = ("server.py", "client.py", "setup.py")
-COMMAND = "grok-claude"  # what a Grok Bot on this Mac runs
+COMMAND = "grok-claude"  # what a Grok Bot on this Mac runs without a tunnel
+WEBHOOK = r"https://[A-Za-z0-9./_-]+"
+ENVIRONMENT = r"env_[A-Za-z0-9]{1,64}"
+
+CONNECTOR_STEPS = """
+Connect Grok Bot:
+  1. In the Grok Bot desktop app, open Connect apps and choose Add a custom connector.
+  2. Name: Claude. Type: Remote HTTPS. Server URL: {address}
+  3. Add an HTTP header named Authorization. This copies its value to the clipboard without showing it:
+       python3 {setup} copy-key
+  4. Ask your Grok Bot to list its Claude projects."""
+COMMAND_STEPS = """
+Connect Grok Bot:
+  1. In the Grok Bot desktop app, open Settings > Computer > Your computer > Execution on this computer.
+     "Ask every time" asks you before each command. "Always allow" lets every Bot run any command on this Mac.
+  2. Paste this to your Grok Bot:
+
+Create a skill named claude-bridge, for working with Claude Projects and Claude threads:
+On my local computer, not your cloud computer, run {command} and no other command.
+Run it with "tools" first to see what it can do. Pass text on standard input, as it shows.
+Claude's answers arrive later through the webhook, so do not poll.
+Then run it with list_projects and tell me what you see."""
 
 
 def fail(message):
@@ -138,10 +159,10 @@ def other_tunnels(config):
     return [pid for pid, command in processes() if pid not in managed and pattern.search(command)]
 
 
-def answers(config):
-    """Say whether a bridge answers on this port. It refuses GET, so HTTP 405 is the healthy answer."""
+def answers(config, address=None):
+    """Say whether a bridge answers. It refuses GET, so HTTP 405 is the healthy answer."""
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:{config.get('port', 8787)}/mcp", timeout=3)
+        urllib.request.urlopen(address or f"http://127.0.0.1:{config.get('port', 8787)}/mcp", timeout=3)
     except urllib.error.HTTPError as e:
         return e.code == 405
     except OSError:
@@ -153,6 +174,16 @@ def port_in_use(config):
     with socket.socket() as s:
         s.settimeout(3)
         return s.connect_ex(("127.0.0.1", config.get("port", 8787))) == 0
+
+
+def tunnel_error():
+    """Return why ngrok could not connect, or None."""
+    log = DIR / "tunnel.log"
+    found = re.findall(r"ERR_NGROK_\d+", log.read_text(errors="replace")) if log.exists() else []
+    if found and found[-1] in ("ERR_NGROK_4018", "ERR_NGROK_105", "ERR_NGROK_107"):
+        return ("ngrok needs an account. Sign up at https://dashboard.ngrok.com, run the "
+                f'"ngrok config add-authtoken" command it shows, then: python3 {DIR / "setup.py"} start')
+    return f"ngrok reported {found[-1]}. See {DIR / 'tunnel.log'}." if found else None
 
 
 def public_address():
@@ -199,7 +230,89 @@ def start(autostart):
         job.start(autostart)
 
 
+def ask(question, default=None, pattern=None, hint=""):
+    """Ask at the terminal. Return keeps the default."""
+    while True:
+        try:
+            answer = input(f"{question}{f' [{default}]' if default else ''} ").strip() or default or ""
+        except (EOFError, KeyboardInterrupt):
+            print()
+            fail("Stopped. Nothing was changed.")
+        if pattern is None or re.fullmatch(pattern, answer):
+            return answer
+        print(hint)
+
+
+def yes(question, default):
+    answer = ask(question, "Y/n" if default else "y/N", "Y/n|y/N|(?i:y|yes|n|no)", "Please answer y or n.")
+    return default if "/" in answer else answer.lower().startswith("y")
+
+
+def default_environment():
+    """Return the environment picked with /remote-env in Claude Code, or None."""
+    try:
+        found = json.loads((Path.home() / ".claude" / "settings.json").read_text())["remote"]["defaultEnvironmentId"]
+        return found if re.fullmatch(ENVIRONMENT, found) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def guide(config):
+    """Fill in the options that were not given, with the current settings as defaults."""
+    if args.ngrok is None and not args.no_ngrok:
+        print("How should Grok Bot connect?\n"
+              "  1. As a connector, through an ngrok tunnel. Also works from your phone. Grok Bot can use only the\n"
+              "     bridge's tools. Needs a free ngrok account.\n"
+              "  2. With a command on this Mac. No tunnel. Grok Bot needs permission to run commands on this Mac.")
+        current = "2" if config and not config.get("ngrokCommand") else "1"
+        if ask("Choose 1 or 2.", current, "[12]", "Please answer 1 or 2.") == "1":
+            args.ngrok = config.get("ngrokCommand") or "ngrok"
+        else:
+            args.no_ngrok = True
+    if args.webhook is None:
+        args.webhook = ask("Webhook URL of the Grok Bot routine, without the key:", config.get("webhookUrl"), WEBHOOK,
+                           "It starts with https:// and has no key in it.")
+    if args.environment is None:
+        print("New threads run in a Claude cloud environment. Use the one that holds your Grok webhook key.\n"
+              "To look up its ID, pick it with /remote-env in Claude Code, then run install again.")
+        args.environment = ask("Its env_... ID, or Return to skip:", config.get("environmentId") or default_environment(), f"({ENVIRONMENT})?",
+                               "It starts with env_.") or None
+        if not args.environment:
+            print("Skipped. Projects work, but new threads need it. Run install again to add it.")
+    if args.autostart is None:
+        args.autostart = yes("Start the bridge when you log in?", True)
+
+
+def replace_tunnels(config, pids):
+    for pid in pids:
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        if not other_tunnels(config):
+            return
+        time.sleep(.1)
+    fail("The other ngrok did not stop.")
+
+
+def next_steps(config):
+    if not config.get("ngrokCommand"):
+        print(COMMAND_STEPS.format(command=shlex.quote(str(DIR / COMMAND))))
+    elif address := public_address():
+        print(CONNECTOR_STEPS.format(address=address, setup=shlex.quote(str(DIR / "setup.py"))))
+
+
+def copy_key():
+    try:
+        token = (DIR / "token").read_text().strip()
+    except OSError:
+        fail("There is no key yet. Run install first.")
+    subprocess.run(["pbcopy"], input=f"Bearer {token}".encode(), check=True)
+    print("Copied. Paste it as the value of the Authorization header.")
+
+
 def install():
+    guided = sys.stdin.isatty() and not args.non_interactive
+    if guided:
+        guide(load_config())
     given = {"webhookUrl": args.webhook, "port": args.port}
     config = {**load_config(), **{key: value for key, value in given.items() if value is not None}}
     if not config.get("webhookUrl"):
@@ -210,10 +323,14 @@ def install():
     for key, command in [("claudeCommand", args.claude or config.get("claudeCommand") or "claude"), ("ngrokCommand", ngrok)]:
         path = shutil.which(os.path.expanduser(command)) if command else None
         if command and not path:
-            fail(f"The {command} command was not found. Nothing was changed.")
+            fail(f"The {command} command was not found. "
+                 + ("Install it with: brew install ngrok. " if key == "ngrokCommand" else "") + "Nothing was changed.")
         config[key] = os.path.abspath(path) if path else None
     if ngrok and (pids := other_tunnels(config)):
-        fail(f"ngrok already runs for this port (process {pids[0]}). Stop it first. Nothing was changed.")
+        if guided and yes(f"ngrok already runs for this port (process {pids[0]}). Replace it?", True):
+            replace_tunnels(config, pids)
+        else:
+            fail(f"ngrok already runs for this port (process {pids[0]}). Stop it first. Nothing was changed.")
     autostart = autostart_on() if args.autostart is None else args.autostart
     DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(DIR, 0o700)
@@ -228,10 +345,10 @@ def install():
         (DIR / "routines.json").unlink()  # those routines start threads in the old environment
     save(DIR / "config.json", (json.dumps(config, indent=2) + "\n").encode())
     start(autostart)
-    status()
+    status(steps=True)
 
 
-def status():
+def status(steps=False):
     config, wanted = load_config(), jobs(load_config())
     if not (DIR / "server.py").exists():
         print("Not installed.")
@@ -246,16 +363,25 @@ def status():
         print(f"The bridge does not answer. See {DIR / 'server.log'}.")
     if pids := strays():
         print(f"A bridge started by hand is running (process {pids[0]}). start replaces it.")
-    print(f"Command for a Grok Bot on this Mac: {DIR / COMMAND}")
     if config.get("ngrokCommand"):
         for _ in range(50 if healthy and args.action != "status" else 1):
-            if public_address():
+            if public_address() or tunnel_error():
                 break
             time.sleep(.1)
-        print("Address for a Grok Bot elsewhere: " + (public_address() or f"unknown, see {DIR / 'tunnel.log'}"))
+        address = public_address()
+        print("Connector address: " + (address or "unknown"))
+        if not address:
+            healthy = False
+            print(tunnel_error() or f"See {DIR / 'tunnel.log'}.")
+        elif not answers(config, address):
+            print("The address does not answer yet. Run status again in a minute.")
+    else:
+        print(f"Command for Grok Bot: {DIR / COMMAND}")
     print("Start at login: " + ("on" if autostart_on() else "off"))
     if not healthy:
         sys.exit(1)
+    if steps:
+        next_steps(config)
 
 
 def set_autostart(on):
@@ -288,7 +414,7 @@ if __name__ == "__main__":
     if sys.platform != "darwin":
         fail("This tool supports only macOS.")
     parser = argparse.ArgumentParser(description="Install and manage the Claude bridge.")
-    parser.add_argument("action", choices=["install", "status", "start", "stop", "autostart", "uninstall"])
+    parser.add_argument("action", choices=["install", "status", "start", "stop", "autostart", "copy-key", "uninstall"])
     parser.add_argument("value", nargs="?", choices=["on", "off"], help="for autostart")
     parser.add_argument("--dir", default=str(SOURCE) if (SOURCE / "config.json").exists() else "~/.grok-claude",
                         help="installation folder (default: ~/.grok-claude)")
@@ -298,8 +424,9 @@ if __name__ == "__main__":
     parser.add_argument("--environment", help="env_... ID of the Claude cloud environment that new threads use")
     tunnel = parser.add_mutually_exclusive_group()
     tunnel.add_argument("--ngrok", nargs="?", const="ngrok", metavar="PATH",
-                        help="also run ngrok, for a Grok Bot that is not on this Mac")
-    tunnel.add_argument("--no-ngrok", action="store_true", help="stop using ngrok")
+                        help="connect Grok Bot through an ngrok tunnel")
+    tunnel.add_argument("--no-ngrok", action="store_true", help="connect Grok Bot with a command on this Mac")
+    parser.add_argument("--non-interactive", action="store_true", help="never ask; use the options and current settings")
     login = parser.add_mutually_exclusive_group()
     login.add_argument("--autostart", dest="autostart", action="store_true", default=None, help="start at login")
     login.add_argument("--no-autostart", dest="autostart", action="store_false", help="do not start at login")
@@ -317,6 +444,8 @@ if __name__ == "__main__":
     elif args.action == "stop":
         stop()
         print("Stopped." + (" It starts again at the next login." if autostart_on() else ""))
+    elif args.action == "copy-key":
+        copy_key()
     elif args.action == "autostart":
         set_autostart(args.value == "on")
     else:

@@ -1,68 +1,10 @@
 #!/usr/bin/env python3
 """Tests for keeping the bridge and its tunnel running. They use real launchd jobs with temporary names."""
-import json, plistlib, sys, time
+import sys
 
 sys.dont_write_bytecode = True
-from harness import *
+from launchd import *
 
-if sys.platform != "darwin":
-    sys.exit("SKIP this needs launchd")
-
-SETUP = SERVER.with_name("setup.py")
-DOMAIN = "gui/%d" % os.getuid()
-dest = tmp / "installed bridge"
-agents = home / "Library" / "LaunchAgents"
-labels = set()
-ngrok = tmp / "bin" / "ngrok"
-ngrok.parent.mkdir()
-ngrok.write_text("#!%s\nimport sys, time\nprint('{\"url\":\"https://bridge-example.test\"}', flush=True)\ntime.sleep(600)\n"
-                 % sys.executable)
-ngrok.chmod(0o700)
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-
-def launchctl(*arguments):
-    return subprocess.run(["launchctl", *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-
-def run(action, *arguments, expected=0):
-    target = SETUP if action == "install" or not (dest / "setup.py").exists() else dest / "setup.py"
-    r = subprocess.run([sys.executable, "-B", str(target), action, "--dir", str(dest), *arguments], env=env,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       universal_newlines=True, timeout=60)
-    for p in list(dest.glob("*.plist")) + list(agents.glob("*.plist")):
-        labels.add(plistlib.loads(p.read_bytes())["Label"])
-    token = (dest / "token").read_text().strip() if (dest / "token").exists() else None
-    assert "Traceback" not in r.stdout and not (token and token in r.stdout), r.stdout
-    assert r.returncode == expected, r.stdout
-    return r.stdout
-
-def pids():
-    """Return the process of each job, as launchd reports it."""
-    found = {}
-    for label in labels:
-        match = re.search(r"^\s*pid = (\d+)", launchctl("print", DOMAIN + "/" + label).stdout, re.M)
-        if match:
-            found[label.split("claude-")[1].split(".")[0]] = int(match.group(1))
-    return found
-
-def status_of(method="GET"):
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-            s.sendall(b"GET /mcp HTTP/1.0\r\n\r\n")
-            return s.recv(64).split()[1].decode()
-    except OSError:
-        return None
-
-def wait_for(condition):
-    end = time.time() + 20
-    while time.time() < end:
-        if condition():
-            return
-        time.sleep(.1)
-    raise AssertionError("Timed out: %s %s" % (pids(), status_of()))
-
-options = ["--claude", str(stand_in), "--ngrok", str(ngrok), "--port", str(port)]
 try:
     assert "--webhook" in run("install", *options, expected=1)
     assert "not found" in run("install", "--webhook", WEBHOOK, "--claude", str(tmp / "none"), "--ngrok", str(ngrok), expected=1)
@@ -70,6 +12,7 @@ try:
     print("PASS a refused install changed nothing")
 
     out = run("install", "--webhook", WEBHOOK, *options)
+    assert "Server URL: https://bridge-example.test/mcp" in out and "does not answer yet" in out, out
     first = pids()
     assert set(first) == {"bridge", "tunnel"} and status_of() == "405", (first, out)
     assert "https://bridge-example.test/mcp" in out and "Start at login: off" in out, out
@@ -137,9 +80,9 @@ try:
 
     (dest / "routines.json").write_text(json.dumps({"acme/website": "trig_example1"}))
     out = run("install", "--no-ngrok")
-    assert set(pids()) == {"bridge"} and "Address" not in out and (dest / "routines.json").exists(), out
+    assert set(pids()) == {"bridge"} and "address" not in out and (dest / "routines.json").exists(), out
     out = run("install", "--environment", "env_example1")
-    assert set(pids()) == {"bridge"} and "Address" not in out and not (dest / "routines.json").exists(), out
+    assert set(pids()) == {"bridge"} and "address" not in out and not (dest / "routines.json").exists(), out
     listed = subprocess.run([str(dest / "grok-claude"), "list_projects"], env={}, cwd="/", stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     assert str(dest / "grok-claude") in out and listed.stdout == "alpha: 0 open jobs\n", listed.stdout
@@ -151,6 +94,5 @@ try:
     assert (dest / "token").read_text() == token and json.loads((dest / "projects.json").read_text()) == projects
     print("PASS uninstall removed the programs and kept the settings")
 finally:
-    for label in labels:
-        launchctl("bootout", DOMAIN + "/" + label)
+    remove_jobs()
     cleanup()
