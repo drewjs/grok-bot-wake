@@ -332,7 +332,8 @@ Find the thread by its title in a `detected` line. The `routed`, `skipped`, or `
 | `-> error …`, or another `-> HTTP` number | The webhook could not be reached, or returned an error | Check the connection, and compare the URL in `bots` with the routine panel. Then run `test NAME`. The watcher keeps trying for 24 hours. |
 | `gave up thread=…` | The webhook did not accept the notification for 24 hours | Fix the problem that the line names. This notification is not sent again. |
 | `dropped thread=…` | The thread has newer news, or its question was answered, before the notification could be sent | Nothing. |
-| `watcher not started, state error` | `state.sqlite` cannot be read | Move `~/.grok-bot-wake/state.sqlite` to another folder, then run `grok-bot-wake start`. Notifications that were waiting are lost. |
+| `saved state was damaged` | `state.sqlite` was damaged. The watcher moved it to the `state-damaged-….sqlite` file that the line names, and started fresh | Nothing. Notifications that were waiting, and events from while the watcher was stopped, are lost. The moved file can be deleted. |
+| `watcher not started, state error` | `state.sqlite` could not be opened or moved, for example because the disk is full | Read the rest of the line and fix the cause, then run `grok-bot-wake start`. |
 | `-> HTTP 200`, but the bot said nothing | The webhook accepted it, so the problem is in Grok Bot | In that bot, check the activity and the prompt of the `t3-wake` routine. Earlier setups named it `grok-bot-wake`. |
 
 If a problem is fixed, the log says `recovered`. `test` checks a bot's URL and key, but not its routes. `routes` checks the routes, but not the key.

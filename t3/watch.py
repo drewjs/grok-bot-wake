@@ -182,6 +182,9 @@ class State:
                 payload TEXT NOT NULL, created REAL NOT NULL, attempts INTEGER NOT NULL, next_attempt REAL NOT NULL,
                 result TEXT);
         """)
+        problem = self.run("PRAGMA integrity_check(1)")[0][0]  # damage does not always stop SQLite from opening a file
+        if problem != "ok":
+            raise sqlite3.DatabaseError(problem)
         self.run("UPDATE deliveries SET next_attempt = min(created, ?)", time.time())  # all due now, oldest first
 
     def run(self, sql, *values):
@@ -245,6 +248,25 @@ class State:
 
     def finish(self, event_id):
         return self.run("DELETE FROM deliveries WHERE event_id = ?", event_id)
+
+def open_state(path, log):
+    """Open the saved state. Move a damaged file aside and start fresh, because launchd would not try again."""
+    try:
+        return State(path)
+    except sqlite3.DatabaseError as e:
+        if type(e) is not sqlite3.DatabaseError:  # a subclass is another problem, such as a full disk
+            raise
+        problem = " ".join(str(e).split())
+    aside = "state-damaged-%s.sqlite" % time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    # The database goes last. A journal that stayed behind could be applied to the new one.
+    for suffix in ("-journal", "-wal", "-shm", ""):
+        old = path.with_name(path.name + suffix)
+        if old.exists():
+            os.chmod(old, 0o600)
+            os.replace(old, path.with_name(aside + suffix))
+    log("saved state was damaged (%s) and moved to %s. Starting fresh: notifications that were waiting are lost" % (
+        problem, aside))
+    return State(path)
 
 def about(bot, payload):
     return "thread=%s status=%s bot=%s" % (payload["threadId"], payload["status"], bot)
@@ -506,7 +528,7 @@ class Watcher:
             self.log("watcher not started, config error: %s: %s" % (type(e).__name__, e))
             sys.exit(0)
         try:
-            self.state = State(lock_dir / "state.sqlite")
+            self.state = open_state(lock_dir / "state.sqlite", self.log)
         except Exception as e:
             self.log("watcher not started, state error: %s: %s" % (type(e).__name__, e))
             sys.exit(0)

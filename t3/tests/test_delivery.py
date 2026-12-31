@@ -130,10 +130,35 @@ try:
     cli("stop")
     (dest / "state.sqlite").write_text("not a database, but long enough to look like a file that was damaged " * 20)
     assert "Could not read what is waiting" in cli("status")
-    cli("start", expected=1)
-    assert "watcher not started, state error: DatabaseError: file is not a database" in log()
+    (dest / "state.sqlite").chmod(0o644)
+    (dest / "state.sqlite-wal").write_text("left over")
+    count = len(requests)
+    cli("start")
+    watching("p1")
+    assert log().count("saved state was damaged (file is not a database) and moved to state-damaged-") == 1
+    aside = sorted(dest.glob("state-damaged-*"))
+    assert {p.name.partition(".")[2] for p in aside} >= {"sqlite", "sqlite-wal"}, aside
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in aside + [dest / "state.sqlite"])
+    assert "not a database" in next(p for p in aside if p.suffix == ".sqlite").read_text()
+    assert "(no notifications)" in log().rsplit("watcher started", 1)[1]
+    put_thread("after-damage")
+    wait_for(lambda: accepted("after-damage"))
+    time.sleep(1)
+    assert len(requests) == count + 1  # nothing about the threads that ended before
+    print("PASS damaged state was moved aside, and the watcher started fresh")
+
+    fail_once("damaged-page")
+    cli("stop")
+    refused.clear()
+    page = state("PRAGMA page_size")[0][0] * (state("SELECT rootpage FROM sqlite_master WHERE name = 'threads'")[0][0] - 1)
+    with open(dest / "state.sqlite", "r+b") as f:
+        f.seek(page)
+        f.write(b"\xaa" * 100)
+    cli("start")
+    watching("p1")
+    assert log().count("saved state was damaged") == 2 and "Waiting to be sent" not in cli("status")
     cli("uninstall", "--delete-key")
     assert not dest.exists()
-    print("PASS damaged state was reported, and uninstall removed it")
+    print("PASS damage inside the file was found at start, and uninstall removed every copy")
 finally:
     cleanup()

@@ -1002,7 +1002,7 @@ def uninstall():
         note, digest = url_note(bot)
         if expand(bot["secretFile"]) in secrets and not delete_keys and note.parent == DIR:
             save(note, digest)
-    for item in manifest.get("files", []):
+    for item in manifest.get("files", []) + list(DIR.glob("state-damaged-*.sqlite*")):
         p = Path(item)
         try:
             resolved = p.resolve()
