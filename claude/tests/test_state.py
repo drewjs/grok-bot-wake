@@ -24,7 +24,7 @@ try:
     closed_job = bridge.send("Close", project="alpha")
     bridge.tool("close_job", request_id=closed_job)
     modes = {p.name: p.stat().st_mode & 0o777 for p in bridge.folder.iterdir() if p.name != "config.json"}
-    assert modes == dict.fromkeys(["token", "projects.json", "jobs.json"], 0o600), modes
+    assert modes == dict.fromkeys(["token", "projects.json", "threads.json", "jobs.json"], 0o600), modes
     assert bridge.folder.stat().st_mode & 0o777 == 0o700
     assert len(bridge.token) >= 32
     print("PASS the folder and its files are private")

@@ -38,9 +38,11 @@ try:
     tools = {tool["name"]: tool["inputSchema"] for tool in bridge.rpc("tools/list")["tools"]}
     assert {name: (set(schema["properties"]), schema.get("required", [])) for name, schema in tools.items()} == {
         "message_claude_project": ({"message", "project", "request_id", "time_limit_minutes"}, ["message"]),
+        "start_thread": ({"task", "repo", "time_limit_minutes"}, ["task"]),
         "list_jobs": (set(), []),
         "close_job": ({"request_id"}, ["request_id"]),
         "add_project": ({"name", "session_id"}, ["name", "session_id"]),
+        "add_thread": ({"name", "session_id"}, ["name", "session_id"]),
         "list_projects": (set(), []),
         "rename_project": ({"name", "new_name"}, ["name", "new_name"]),
         "remove_project": ({"name"}, ["name"]),
@@ -72,6 +74,7 @@ try:
         "message_claude_project": {"message": "Hello", "project": "alpha"},
         "close_job": {"request_id": "req_00000000"},
         "add_project": {"name": "beta", "session_id": "session_example2"},
+        "add_thread": {"name": "beta", "session_id": "session_example2"},
         "rename_project": {"name": "alpha", "new_name": "beta"},
         "remove_project": {"name": "alpha"},
     }
