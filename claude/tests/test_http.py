@@ -38,7 +38,7 @@ try:
     tools = {tool["name"]: tool["inputSchema"] for tool in bridge.rpc("tools/list")["tools"]}
     assert {name: (set(schema["properties"]), schema.get("required", [])) for name, schema in tools.items()} == {
         "message_claude_project": ({"message", "project", "request_id"}, ["message"]),
-        "start_thread": ({"task", "repo"}, ["task"]),
+        "start_thread": ({"task", "repo"}, ["task", "repo"]),
         "list_jobs": (set(), []),
         "close_job": ({"request_id"}, ["request_id"]),
         "add_project": ({"name", "session_id"}, ["name", "session_id"]),

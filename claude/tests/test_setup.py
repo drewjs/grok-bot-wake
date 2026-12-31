@@ -135,11 +135,19 @@ try:
         assert str(port) in run("start", expected=1) and not pids()
     print("PASS a bridge that cannot start says why and is not retried forever")
 
+    (dest / "routines.json").write_text(json.dumps({"acme/website": "trig_example1"}))
     out = run("install", "--no-ngrok")
-    assert set(pids()) == {"bridge"} and "Address" not in out, out
+    assert set(pids()) == {"bridge"} and "Address" not in out and (dest / "routines.json").exists(), out
+    out = run("install", "--environment", "env_example1")
+    assert set(pids()) == {"bridge"} and "Address" not in out and not (dest / "routines.json").exists(), out
+    listed = subprocess.run([str(dest / "grok-claude"), "list_projects"], env={}, cwd="/", stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    assert str(dest / "grok-claude") in out and listed.stdout == "alpha: 0 open jobs\n", listed.stdout
+    print("PASS the bridge works without ngrok, through its own command")
+
     run("install", "--ngrok", str(ngrok), "--autostart")
     assert "still in" in run("uninstall") and not pids() and status_of() is None
-    assert not list(agents.iterdir()) and not (dest / "server.py").exists()
+    assert not list(agents.iterdir()) and not [p for p in dest.iterdir() if p.suffix == ".py" or p.name == "grok-claude"]
     assert (dest / "token").read_text() == token and json.loads((dest / "projects.json").read_text()) == projects
     print("PASS uninstall removed the programs and kept the settings")
 finally:

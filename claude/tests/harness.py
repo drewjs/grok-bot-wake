@@ -19,6 +19,10 @@ import json, sys, time
 from pathlib import Path
 here = Path(__file__).parent
 mode = (here / "mode").read_text()
+if "RemoteTrigger" in sys.argv:
+    import routines
+    sys.exit(routines.answer(here, sys.argv))
+sys.dont_write_bytecode = True
 with open(here / "calls", "a") as f:
     f.write(json.dumps(sys.argv) + "\n")
 if mode == "hang":
@@ -31,12 +35,67 @@ if mode != "silent":
     print("Sent to cloud session", sys.argv[-1])
 ''')
 stand_in.chmod(0o700)
+(tmp / "routines.py").write_text(r'''
+"""A stand-in for Claude's routines, reached through the claude command's RemoteTrigger tool."""
+import fcntl, json, time
+
+def answer(here, argv):
+    request = json.loads(argv[argv.index("-p") + 1].split("\n", 1)[1])
+    with open(here / "routines.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(here / "asked", "a") as f:
+            f.write(json.dumps([request, argv]) + "\n")
+        path = here / "routines"
+        known = json.loads(path.read_text()) if path.exists() else []
+        faults = json.loads((here / "faults").read_text()) if (here / "faults").exists() else {}
+        fault = faults.get(request["action"])
+        def emit(**event):
+            print(json.dumps(event), flush=True)
+        print("not json")
+        emit(type="system", subtype="init")
+        if fault == "no call":
+            return emit(type="result", result="Not logged in")
+        emit(type="assistant", message={"content": [{"type": "tool_use", "name": "RemoteTrigger", "input": request}]})
+        if fault == "hang":
+            time.sleep(20)
+        if fault == "die":
+            return 1
+        def result(found, **more):
+            emit(type="user", message={"content": [{"type": "tool_result", "content": "shortened"}]},
+                 tool_use_result=found, **more)
+        if fault == "denied":
+            result("Error: needs your approval", tool_result_meta=[{"non_execution_kind": "user-rejected"}])
+        elif fault == "broken":
+            result("Error: connection reset")
+        elif fault:
+            result(fault)
+        elif request["action"] == "list":
+            result({"status": 200, "json": json.dumps({"data": known, "has_more": False})})
+        elif request["action"] == "create":
+            made = {**request["body"], "id": "trig_example%d" % (len(known) + 1)}
+            path.write_text(json.dumps(known + [made]))
+            result({"status": 200, "json": json.dumps({"trigger": made})})
+        elif request["trigger_id"] in [r["id"] for r in known]:
+            result({"status": 200, "json": json.dumps({"session_id": "cse_example9"})})
+        else:
+            result({"status": 404, "json": json.dumps({"error": {"message": "Trigger not found"}})})
+    time.sleep(20)  # the server must not wait for the end
+''')
 
 def behave(mode):
     """Choose what the stand-in does: ok, garbled, silent, refuse or hang."""
     (tmp / "mode").write_text(mode)
 
 behave("ok")
+
+def fault(**faults):
+    """Choose which routine requests go wrong, and how."""
+    (tmp / "faults").write_text(json.dumps(faults))
+
+def asked():
+    """Return every routine request with the arguments of the claude command, oldest first."""
+    path = tmp / "asked"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 def calls():
     """Return the arguments of every run of the stand-in, oldest first."""

@@ -143,9 +143,10 @@ python3 -B t3/tests/test_autostart.py
 
 On macOS, all but `test_routes.py` briefly add jobs with temporary names to launchd, and remove them.
 
-[`claude/server.py`](claude/server.py) is the start of Claude support: a local MCP server that lets a Grok Bot send messages to Claude Projects and threads, and start new threads. [`claude/setup.py`](claude/setup.py) keeps it and an ngrok tunnel running under launchd. It is not ready for use yet, and `t3/setup.py` does not install it. Its tests use temporary folders and stand-ins for the `claude` command and Claude's API. They can also run at the same time. `test_setup.py` briefly adds jobs with temporary names to launchd, and removes them:
+[`claude/server.py`](claude/server.py) is the start of Claude support: a local MCP server that lets a Grok Bot send messages to Claude Projects and threads, and start new threads in any GitHub repo. A Grok Bot that can run commands on the same Mac uses it through [`claude/client.py`](claude/client.py). A Grok Bot elsewhere needs a tunnel such as ngrok, which is optional. [`claude/setup.py`](claude/setup.py) keeps the server running under launchd. It is not ready for use yet, and `t3/setup.py` does not install it. New threads need Claude Code's auto mode, because Claude Code asks for approval otherwise. Its tests use temporary folders and a stand-in for the `claude` command. They can also run at the same time. `test_setup.py` briefly adds jobs with temporary names to launchd, and removes them:
 
 ```sh
+python3 -B claude/tests/test_client.py
 python3 -B claude/tests/test_http.py
 python3 -B claude/tests/test_messages.py
 python3 -B claude/tests/test_projects.py

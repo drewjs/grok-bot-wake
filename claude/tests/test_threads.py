@@ -1,149 +1,150 @@
 #!/usr/bin/env python3
 """Tests for starting, connecting and messaging standalone Claude threads."""
-import json, sys, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import sys, threading
 
 sys.dont_write_bytecode = True
 from harness import *
 
-TOKEN = "dummy_thread_token_1234567890"
-PATH = "/v1/claude_code/routines/trig_example1/fire"
-fired = []  # every (path, headers, body) that the stand-in API received
-answer = {}
+ENVIRONMENT = "env_example1"
 
-def api(status=200, body=None, delay=0, location=None):
-    """Choose how the stand-in API answers."""
-    answer.update(status=status, delay=delay, location=location, body=json.dumps(
-        {"claude_code_session_id": "cse_example9"} if body is None else body).encode())
+def make(projects=None, **options):
+    return Bridge(projects, environmentId=ENVIRONMENT, **options)
 
-class Api(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_GET(self):
-        self.do_POST()
-
-    def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        fired.append((self.path, dict(self.headers), body))
-        now = dict(answer)
-        time.sleep(now["delay"])
-        try:
-            self.send_response(now["status"])
-            if now["location"]:
-                self.send_header("Location", now["location"])
-            self.send_header("Content-Length", str(len(now["body"])))
-            self.end_headers()
-            self.wfile.write(now["body"])
-        except OSError:  # the server gave up waiting
-            pass
-
-def make(tasks=("website",), token=TOKEN, port=None, **options):
-    """Start a server that can start threads for these repos."""
-    url = "http://127.0.0.1:%d%s" % (port or server.server_port, PATH)
-    bridge = Bridge(threadTasks={name: {"fireUrl": url, "tokenFile": "thread-token-" + name} for name in tasks}, **options)
-    for name in tasks:
-        if token is not None:
-            (bridge.folder / ("thread-token-" + name)).write_text(token + "\n")
-    return bridge
-
-def started(bridge, task, **arguments):
-    text = bridge.tool("start_thread", task=task, **arguments)
+def started(bridge, task, repo="acme/website"):
+    text = bridge.tool("start_thread", task=task, repo=repo)
     return re.search(r"request_id=(req_[0-9a-f]{8}) ", text).group(1), text
 
 def job_of(text):
     return re.search("req_[0-9a-f]{8}", text).group()
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Api)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-api()
+def actions(since=0):
+    return [request["action"] for request, _ in asked()[since:]]
+
+def routines():
+    path = tmp / "routines"
+    return json.loads(path.read_text()) if path.exists() else []
+
 try:
-    bridge = make(projects=ONE)
+    bridge = make(ONE)
     task = 'Fix "it" in $(pwd) {rid}\n\u6f22 `x`'
+    begin = time.time()
     rid, text = started(bridge, task)
-    assert text == ("Started a Claude thread. repo=website request_id=%s "
-                    "thread_url=https://claude.ai/code/session_example9" % rid), text
-    [(path, headers, body)] = fired
-    assert path == PATH and headers["Authorization"] == "Bearer " + TOKEN and "anthropic-beta" in map(str.lower, headers), headers
-    sent = json.loads(body)
-    assert list(sent) == ["text"]
-    start = "[Message from Grok Bot, request_id=%s]\nNew request:\n%s\n" % (rid, task)
-    assert sent["text"].startswith(start), sent
-    rules = sent["text"][len(start):]
-    assert "from this thread to %s with" % WEBHOOK in rules and '"request_id" set to "%s"' % rid in rules, rules
+    assert time.time() - begin < 10, "The server waited for the claude command to end"
+    url = "https://claude.ai/code/session_example9"
+    assert text == "Started a Claude thread. repo=acme/website request_id=%s thread_url=%s" % (rid, url), text
+    assert actions() == ["list", "create", "run"]
+    assert not any("Fix" in " ".join(argv) for _, argv in asked()), "The task went through a model"
+    assert not any("permission" in a or "dangerously" in a for _, argv in asked() for a in argv)
+    [made] = routines()
+    where = made["job_config"]["ccr"]
+    assert where["environment_id"] == ENVIRONMENT, made
+    assert where["session_context"]["sources"] == [{"git_repository": {"url": "https://github.com/acme/website"}}]
+    [(_, _, prompt, _, target)] = calls()
+    begin = "[Message from Grok Bot, request_id=%s]\nNew request:\n%s\n" % (rid, task)
+    assert target == "session_example9" and prompt.startswith(begin), prompt
+    rules = prompt[len(begin):]
+    assert "from this thread to %s with" % WEBHOOK in rules and '"request_id" set to "%s"' % rid in rules and url in rules, rules
     assert "{" not in rules and "coordinator" not in rules, rules
-    assert not calls()
-    print("PASS a new thread got the task exactly as written")
+    print("PASS a new repo needed no setup, and the thread got the task exactly as written")
 
     bridge = bridge.restart()
-    assert "%s [website] " % rid in bridge.tool("list_jobs") and "/session_example9" in bridge.tool("list_jobs")
+    assert "%s [acme/website] " % rid in bridge.tool("list_jobs") and url in bridge.tool("list_jobs")
     assert bridge.send("Yes", request_id=rid) == rid
-    program, flag, prompt, cloud, target = calls()[-1]
-    assert target == "session_example9" and "Follow-up:\nYes\n" in prompt, calls()[-1]
-    assert "from this thread" in prompt and "https://claude.ai/code/session_example9" in prompt
-    assert "coordinator" not in prompt, prompt
-    assert "alpha" in bridge.tool("list_projects") and "website" not in bridge.tool("list_projects")
+    assert calls()[-1][-1] == "session_example9" and "Follow-up:\nYes\n" in calls()[-1][2], calls()[-1]
+    assert "from this thread" in calls()[-1][2] and "coordinator" not in calls()[-1][2]
+    assert "website" not in bridge.tool("list_projects")
     bridge.tool("close_job", request_id=rid)
-    assert bridge.tool("list_jobs") == "No open jobs." and len(fired) == 1
+    assert bridge.tool("list_jobs") == "No open jobs."
     print("PASS follow-ups reached the started thread, also after a restart")
 
-    # A Project with the same name as a repo is a separate thing.
-    bridge.tool("rename_project", name="alpha", new_name="website")
-    rid, _ = started(bridge, "Again")
-    bridge.tool("rename_project", name="website", new_name="alpha")
-    assert "%s [website] " % rid in bridge.tool("list_jobs") and bridge.tool("list_projects") == "alpha: 0 open jobs"
-    bridge.tool("remove_project", name="alpha")
-    bridge.send("Still there?", request_id=rid)
-    assert calls()[-1][-1] == "session_example9"
-    print("PASS a started thread was not mixed up with a Project")
+    for name in ["acme/website", "website", "ACME/Website", "https://github.com/acme/website", "git@github.com:acme/website.git",
+                 "https://github.com/acme/website.git", "https://github.com/acme/website/"]:
+        count = len(asked())
+        assert "repo=acme/website " in started(bridge, "Hello", name)[1] and actions(count) == ["run"], name
+    (bridge.folder / "routines.json").unlink()
+    bridge, count = bridge.restart(), len(asked())
+    started(bridge, "Hello")
+    assert actions(count) == ["list", "run"] and len(routines()) == 1
+    bridge, count = bridge.restart(), len(asked())
+    started(bridge, "Hello")
+    assert actions(count) == ["run"] and (bridge.folder / "routines.json").stat().st_mode & 0o777 == 0o600
+    print("PASS a repo's routine was reused, under any form of its name")
 
-    several, count = make(["website", "api"]), len(fired)
-    text = several.error("start_thread", task="Hello")
-    assert "website" in text and "api" in text, text
-    for repo in ["other", "", 5, ["api"]]:
-        several.error("start_thread", task="Hello", repo=repo)
+    count = len(routines())
+    threads = [threading.Thread(target=started, args=(bridge, "Hello", "acme/api")) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(routines()) == count + 1 and bridge.tool("list_jobs").count("[acme/api]") == 4
+    print("PASS starting several threads at once in a new repo made one routine")
+
+    for change in [{"enabled": False}, {"name": "grok-bot: acme/other"}, {"job_config": {}}, {"job_config": None}]:
+        (tmp / "routines").write_text(json.dumps([{**made, **change}]))
+        started(make(), "Hello")
+        assert len(routines()) == 2, change
+    (tmp / "routines").write_text("[]")
+    count = len(asked())
+    started(bridge, "Hello")
+    assert actions(count) == ["run", "list", "create", "run"] and len(routines()) == 1
+    print("PASS a deleted or changed routine was replaced")
+
+    count, sent = len(asked()), len(calls())
+    for repo in [None, "", 5, ["acme/website"], "other", "acme/", "a/b/c", "acme/we bsite", "https://example.com/acme/website"]:
+        assert "owner/name" in bridge.error("start_thread", task="Hello", repo=repo), repo
     for bad in [None, 5, "", " \n", "a\0b", "\ud800"]:
-        several.error("start_thread", task=bad, repo="api")
-    assert "owner" in Bridge().error("start_thread", task="Hello")
-    for token in [None, "", "short", "with spaces in the middle of it"]:
-        assert "thread-token-website" in make(token=token).error("start_thread", task="Hello")
-    assert len(fired) == count and several.tool("list_jobs") == "No open jobs."
-    started(several, "x" * 200_000, repo="api")
-    print("PASS bad requests and missing tokens started nothing")
+        bridge.error("start_thread", task=bad, repo="acme/website")
+    assert "--environment" in Bridge().error("start_thread", task="Hello", repo="acme/website")
+    assert len(asked()) == count and len(calls()) == sent
+    started(bridge, "x" * 200_000)
+    print("PASS bad requests started nothing")
 
-    for status in [400, 401, 404, 429]:
-        api(status, {"error": "SECRET detail"})
-        count, text = len(fired), bridge.error("start_thread", task="Hello")
-        assert str(status) in text and "unconfirmed" not in text and "SECRET" not in text, text
-        assert len(fired) == count + 1 and job_of(text) not in bridge.tool("list_jobs")
-    with socket.socket() as closed:
-        closed.bind(("127.0.0.1", 0))
-        port = closed.getsockname()[1]
-    text = make(port=port).error("start_thread", task="Hello")
-    assert "start failed" in text, text
-    print("PASS a refused start closed the job")
+    def error(status, message="Some detail"):
+        return {"status": status, "json": json.dumps({"error": {"message": message}})}
+    refusals = {"no call": "Not logged in", "denied": "needs your approval"}
+    for action in ["list", "create", "run"]:
+        for how, said in [*refusals.items(), (error(400), "HTTP 400 Some detail"), (error(429), "HTTP 429")]:
+            fault(**{action: how})
+            if action != "run":
+                (tmp / "routines").write_text("[]")
+            sent, fresh = len(calls()), make()
+            text = fresh.error("start_thread", task="Hello", repo="acme/website")
+            assert "start failed" in text and said in text and "unconfirmed" not in text, (action, how, text)
+            assert fresh.tool("list_jobs") == "No open jobs." and len(calls()) == sent
+    for how in ["die", "broken", error(500), {"status": 200, "json": "?"}]:
+        fault(create=how)
+        (tmp / "routines").write_text("[]")
+        assert "start failed" in make().error("start_thread", task="Hello", repo="acme/website"), how
+    print("PASS a refused start said why and closed the job")
 
-    api(302, location="http://127.0.0.1:%d/stolen" % server.server_port)
-    bridge.error("start_thread", task="Hello")
-    assert fired[-1][0] == PATH
-    print("PASS the token did not follow a redirect")
-
-    for options in [{"status": 500}, {"status": 503}, {"body": {}}, {"body": []}, {"body": {"claude_code_session_id": 5}},
-                    {"body": {"claude_code_session_id": "cse_a/../b"}}, {"delay": 3}]:
-        api(**options)
-        slow = make(sendTimeoutSeconds=1)
-        count, text = len(fired), slow.error("start_thread", task="Hello")
-        assert "unconfirmed" in text and "do not retry" in text and len(fired) == count + 1, (options, text)
-        assert job_of(text) in slow.restart().tool("list_jobs")
-    slow = bridges[-1]
-    runs = len(calls())
+    for how in ["die", "broken", "hang", error(500), {"status": 200, "json": "?"}, {"status": 200, "json": "{}"},
+                {"status": 200, "json": '{"session_id": "cse_a/../b"}'}, {"status": 200, "json": '{"session_id": 5}'}]:
+        fault(run=how)
+        slow = make(startTimeoutSeconds=3)
+        count = len(asked())
+        text = slow.error("start_thread", task="Hello", repo="acme/website")
+        assert "unconfirmed" in text and "do not retry" in text and actions(count).count("run") == 1, (how, text)
+        slow = slow.restart()
+        assert job_of(text) in slow.tool("list_jobs")
+    sent = len(calls())
     slow.error("message_claude_project", message="Hello", request_id=job_of(text))
-    assert len(calls()) == runs
-    slow.tool("close_job", request_id=job_of(text))
+    assert len(calls()) == sent
+    fault()
     print("PASS an unclear start was not repeated and left the job open")
 
-    api()
-    bridge = make(projects=ONE)
+    behave("refuse")
+    sent, text = len(calls()), bridge.error("start_thread", task="Hello", repo="acme/website")
+    assert "did not arrive" in text and "The stand-in refused" in text and url in text and len(calls()) == sent + 3, text
+    behave("ok")
+    bridge.send("Hello again", request_id=job_of(text))
+    behave("hang")
+    slow = make(sendTimeoutSeconds=1)
+    sent, text = len(calls()), slow.error("start_thread", task="Hello", repo="acme/website")
+    assert "do not resend" in text and url in text and len(calls()) == sent + 1, text
+    behave("ok")
+    print("PASS a task that did not arrive was sent again only if that was safe")
+
+    bridge = Bridge(ONE)
     assert "gamma" in bridge.tool("add_thread", name="gamma", session_id="session_example3")
     bridge.error("add_thread", name="alpha", session_id="session_example4")
     bridge.error("add_project", name="gamma", session_id="session_example4")
@@ -164,25 +165,22 @@ try:
     assert "delta" not in bridge.restart().tool("list_projects")
     print("PASS an existing thread was connected, messaged, renamed and removed")
 
-    bridge, count = make(), len(fired)
-    for n in range(25):
+    bridge = make()
+    for n in range(12):
         started(bridge, "Delete branch %d" % n)
-    assert len(fired) == count + 25
-    added = json.loads(fired[-1][2])["text"].split("\n---\n", 1)[1].lower()
+    added = calls()[-1][2].split("\n---\n", 1)[1].lower()
     assert not re.search("draft|merge|deploy|delet|approv|limit|permission|protect", added), added
     print("PASS any number of threads was started, with no rules about the work")
 
-    good = {"fireUrl": "https://api.anthropic.com" + PATH, "tokenFile": "thread-token"}
-    for tasks in [[], None, {"Website": good}, {"website": None}, {"website": {}}] + [{"website": {**good, **bad}} for bad in [
-            {"fireUrl": "https://example.com" + PATH}, {"fireUrl": "http://api.anthropic.com" + PATH},
-            {"fireUrl": good["fireUrl"] + "?x=1"}, {"fireUrl": "https://api.anthropic.com.example.com" + PATH},
-            {"tokenFile": "token"}, {"tokenFile": "../thread-token"}, {"tokenFile": None}]]:
-        assert "threadTasks" in refused(make_folder({"config.json": config(threadTasks=tasks)})), tasks
+    for bad in ["", "example1", 5, ["env_example1"]]:
+        assert "environmentId" in refused(make_folder({"config.json": config(environmentId=bad)})), bad
+    for bad in [0, "90", None]:
+        assert "startTimeoutSeconds" in refused(make_folder({"config.json": config(startTimeoutSeconds=bad)})), bad
+    for bad in [[], {"website": "trig_example1"}, {"acme/website": "example1"}, {"acme/website": None}]:
+        assert "routines.json" in refused(make_folder({"config.json": config(), "routines.json": bad})), bad
     assert "threads.json" in refused(make_folder({"config.json": config(), "projects.json": ONE, "threads.json": ONE}))
+    Bridge(threadTasks={"website": {}})  # a setting from an older version
     print("PASS wrong thread settings were refused")
     finish()
-    assert not any(TOKEN in b.log.read_text() for b in bridges), "The thread token appeared in the output"
-    assert not any(TOKEN in " ".join(call) for call in calls())
 finally:
     cleanup()
-    server.shutdown()

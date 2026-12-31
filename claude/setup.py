@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Keep the Claude bridge and its ngrok tunnel running under macOS's launchd. Requires Python 3.9 or newer."""
-import argparse, hashlib, json, os, plistlib, re, shutil, signal, socket, subprocess, sys, time
+"""Keep the Claude bridge, and ngrok if wanted, running under macOS's launchd. Requires Python 3.9 or newer."""
+import argparse, hashlib, json, os, plistlib, re, shlex, shutil, signal, socket, subprocess, sys, time
 import urllib.error, urllib.request
 from pathlib import Path
 
@@ -8,6 +8,8 @@ sys.dont_write_bytecode = True  # keep __pycache__ out of the installation folde
 SOURCE = Path(__file__).resolve().parent
 DOMAIN = f"gui/{os.getuid()}"
 AGENTS = Path.home() / "Library" / "LaunchAgents"
+FILES = ("server.py", "client.py", "setup.py")
+COMMAND = "grok-claude"  # what a Grok Bot on this Mac runs
 
 
 def fail(message):
@@ -202,21 +204,28 @@ def install():
     config = {**load_config(), **{key: value for key, value in given.items() if value is not None}}
     if not config.get("webhookUrl"):
         fail("Give the Grok Bot webhook URL with --webhook. Nothing was changed.")
-    for key, command, wanted in [("claudeCommand", args.claude or config.get("claudeCommand") or "claude", True),
-                                 ("ngrokCommand", args.ngrok or config.get("ngrokCommand") or "ngrok", not args.no_ngrok)]:
-        path = shutil.which(os.path.expanduser(command))
-        if wanted and not path:
+    if args.environment:
+        config["environmentId"] = args.environment
+    ngrok = None if args.no_ngrok else args.ngrok or config.get("ngrokCommand")
+    for key, command in [("claudeCommand", args.claude or config.get("claudeCommand") or "claude"), ("ngrokCommand", ngrok)]:
+        path = shutil.which(os.path.expanduser(command)) if command else None
+        if command and not path:
             fail(f"The {command} command was not found. Nothing was changed.")
-        config[key] = os.path.abspath(path) if wanted else None
-    if not args.no_ngrok and (pids := other_tunnels(config)):
+        config[key] = os.path.abspath(path) if path else None
+    if ngrok and (pids := other_tunnels(config)):
         fail(f"ngrok already runs for this port (process {pids[0]}). Stop it first. Nothing was changed.")
     autostart = autostart_on() if args.autostart is None else args.autostart
     DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(DIR, 0o700)
     if SOURCE != DIR:
-        for name in ("server.py", "setup.py"):
+        for name in FILES:
             save(DIR / name, (SOURCE / name).read_bytes())
+    command = [python_path(), "-B", str(DIR / "client.py"), "--dir", str(DIR), "--command", str(DIR / COMMAND)]
+    save(DIR / COMMAND, f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n'.encode())
+    os.chmod(DIR / COMMAND, 0o700)
     stop()  # before the settings change, because the port or the tunnel may differ
+    if config.get("environmentId") != load_config().get("environmentId") and (DIR / "routines.json").exists():
+        (DIR / "routines.json").unlink()  # those routines start threads in the old environment
     save(DIR / "config.json", (json.dumps(config, indent=2) + "\n").encode())
     start(autostart)
     status()
@@ -237,12 +246,13 @@ def status():
         print(f"The bridge does not answer. See {DIR / 'server.log'}.")
     if pids := strays():
         print(f"A bridge started by hand is running (process {pids[0]}). start replaces it.")
+    print(f"Command for a Grok Bot on this Mac: {DIR / COMMAND}")
     if config.get("ngrokCommand"):
         for _ in range(50 if healthy and args.action != "status" else 1):
             if public_address():
                 break
             time.sleep(.1)
-        print("Address for Grok Bot: " + (public_address() or f"unknown, see {DIR / 'tunnel.log'}"))
+        print("Address for a Grok Bot elsewhere: " + (public_address() or f"unknown, see {DIR / 'tunnel.log'}"))
     print("Start at login: " + ("on" if autostart_on() else "off"))
     if not healthy:
         sys.exit(1)
@@ -268,8 +278,9 @@ def uninstall():
         for path in (job.at_login, job.until_logout, job.log):
             if path.exists():
                 path.unlink()
-    for name in ("server.py", "setup.py"):
-        (DIR / name).unlink()
+    for name in (*FILES, COMMAND):
+        if (DIR / name).exists():
+            (DIR / name).unlink()
     print(f"Removed the bridge. Your settings, tokens, projects and jobs are still in {DIR}.")
 
 
@@ -284,8 +295,11 @@ if __name__ == "__main__":
     parser.add_argument("--webhook", help="webhook URL of the Grok Bot routine, without the key")
     parser.add_argument("--port", type=int, help="local port (default: 8787)")
     parser.add_argument("--claude", help="path to the claude command")
-    parser.add_argument("--ngrok", help="path to the ngrok command")
-    parser.add_argument("--no-ngrok", action="store_true", help="do not run ngrok")
+    parser.add_argument("--environment", help="env_... ID of the Claude cloud environment that new threads use")
+    tunnel = parser.add_mutually_exclusive_group()
+    tunnel.add_argument("--ngrok", nargs="?", const="ngrok", metavar="PATH",
+                        help="also run ngrok, for a Grok Bot that is not on this Mac")
+    tunnel.add_argument("--no-ngrok", action="store_true", help="stop using ngrok")
     login = parser.add_mutually_exclusive_group()
     login.add_argument("--autostart", dest="autostart", action="store_true", default=None, help="start at login")
     login.add_argument("--no-autostart", dest="autostart", action="store_false", help="do not start at login")

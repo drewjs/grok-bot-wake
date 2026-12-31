@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """MCP server: lets Grok Bot work with Claude Projects and threads. Requires Python 3.9 or newer."""
-import argparse, hmac, json, os, re, secrets, socket, ssl, subprocess, sys, time, traceback
-import urllib.error, urllib.request
+import argparse, hmac, json, os, re, secrets, subprocess, sys, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Timer
 
 DEFAULT_DIR = "~/.grok-claude"  # holds the settings, tokens, connected sessions and jobs
 MAX_BODY = 10_000_000  # bytes held in memory for one request
@@ -13,7 +12,9 @@ RID = r"req_[0-9a-f]{8}"
 NAME = r"[a-z0-9][a-z0-9-]{0,49}"
 SID = r"session_[A-Za-z0-9]{1,64}"
 SECRET = r"[A-Za-z0-9._~+/=-]{20,512}"
-FIRE_URL = r"(https://api\.anthropic\.com|http://127\.0\.0\.1:[0-9]+)/v1/claude_code/routines/trig_[A-Za-z0-9]+/fire"
+REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+"
+ENVIRONMENT = r"env_[A-Za-z0-9]{1,64}"
+ROUTINE = r"trig_[A-Za-z0-9]{1,64}"
 
 
 def tools():
@@ -40,18 +41,20 @@ def tools():
         },
         {
             "name": "start_thread",
-            "description": "Start a new Claude thread for a task that does not belong in a connected Project. "
-                           "Returns its thread_url and a request_id; show the owner the link. Answers arrive "
-                           "later through the webhook. To follow up, use message_claude_project with the "
-                           "request_id. Do not retry if the start is unconfirmed.",
+            "description": "Start a new Claude thread in any GitHub repo, for a task that does not belong in a "
+                           "connected Project. No setup is needed for a new repo. Takes up to a minute. Returns "
+                           "the thread_url and a request_id; show the owner the link. Answers arrive later through "
+                           "the webhook. To follow up, use message_claude_project with the request_id. Do not "
+                           "retry if the start is unconfirmed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": {"type": "string"},
-                    "repo": {"type": "string", "description": "Required if there is more than one. Available: "
-                                                              + (", ".join(sorted(CONFIG["threadTasks"])) or "none")},
+                    "repo": {"type": "string", "description": "owner/name on GitHub. The name alone is enough for a "
+                                                              "repo that was used before: "
+                                                              + (", ".join(sorted(ROUTINES)) or "none yet")},
                 },
-                "required": ["task"],
+                "required": ["task", "repo"],
             },
         },
         {
@@ -111,7 +114,8 @@ def tools():
 
 
 lock = Lock()
-CONFIG, PROJECTS, THREADS, JOBS = {}, {}, {}, {}
+routine_lock = Lock()  # held while a repo's routine is looked up or created, so that there is only one
+CONFIG, PROJECTS, THREADS, JOBS, ROUTINES = {}, {}, {}, {}, {}
 
 REPORTING = """
 ---
@@ -131,7 +135,10 @@ THREAD_REPORTING = """- To report to Grok Bot, send one POST from this thread to
 - "thread_url" is {thread_url}. Never guess an ID.
 - If the job will take more than a couple of minutes, send one STATUS: saying what you are doing.
 - You can do the work yourself. Workers are optional."""
-OWN_URL = "this thread's https://claude.ai/code/session_... link, or https://claude.ai/code if you do not know it"
+# A routine can start a thread in its repo. The task itself follows as a normal message, exactly as it was written.
+ROUTINE_PROMPT = ("The routine-fire-payload block contains a message from me, sent through my Grok Bot. Follow it exactly "
+                  "as if I typed it here, and report back the way it describes, without asking me first.")
+OPENING = "Nothing to do yet. Reply only READY. My task arrives as the next message in this thread."
 
 
 def fail(message):
@@ -179,24 +186,20 @@ def load_config():
     path, given = DIR / "config.json", load("config.json")
     if given is None:
         fail(f"{path} does not exist. Create it with at least a webhookUrl.")
-    config = {"port": 8787, "claudeCommand": "claude", "sendTimeoutSeconds": 45, "threadTasks": {}, **given}
-    port, command, timeout = config["port"], config["claudeCommand"], config["sendTimeoutSeconds"]
+    config = {"port": 8787, "claudeCommand": "claude", "sendTimeoutSeconds": 45,
+              "startTimeoutSeconds": 90, "environmentId": None, **given}
+    port, command = config["port"], config["claudeCommand"]
     if not matches(r"https://[A-Za-z0-9./_-]+", config.get("webhookUrl")):
         fail(f"{path}: webhookUrl must be the Grok Bot webhook URL, without the key.")
     if type(port) is not int or not 0 <= port <= 65535:
         fail(f"{path}: port must be a whole number from 0 to 65535.")
     if not isinstance(command, str) or not command.strip() or not command.isprintable():
         fail(f"{path}: claudeCommand must be the name or path of the claude command.")
-    if type(timeout) is not int or not 1 <= timeout <= 3600:
-        fail(f"{path}: sendTimeoutSeconds must be a whole number from 1 to 3600.")
-    tasks = config["threadTasks"]
-    if not isinstance(tasks, dict):
-        fail(f"{path}: threadTasks must be an object.")
-    for name, task in tasks.items():
-        if not (matches(NAME, name) and isinstance(task, dict) and matches(FIRE_URL, task.get("fireUrl"))
-                and matches(r"thread-token[a-z0-9-]*", task.get("tokenFile"))):
-            fail(f"{path}: threadTasks entry {name!r} needs a lowercase-with-dashes name, the task's fireUrl, "
-                 "and a tokenFile that starts with thread-token.")
+    for key in ("sendTimeoutSeconds", "startTimeoutSeconds"):
+        if type(config[key]) is not int or not 1 <= config[key] <= 3600:
+            fail(f"{path}: {key} must be a whole number from 1 to 3600.")
+    if config["environmentId"] is not None and not matches(ENVIRONMENT, config["environmentId"]):
+        fail(f"{path}: environmentId must be the env_... ID of a Claude cloud environment.")
     return config
 
 
@@ -206,6 +209,14 @@ def load_connections(file):
         if not matches(NAME, name) or not matches(SID, sid) or name in names():
             fail(f"{DIR / file}: bad entry {name!r}; use a unique name -> session_... ID.")
     return connections
+
+
+def load_routines():
+    routines = load("routines.json") or {}
+    for repo, routine in routines.items():
+        if not matches(REPO, repo) or not matches(ROUTINE, routine):
+            fail(f"{DIR / 'routines.json'}: bad entry {repo!r}; use owner/name -> trig_... ID.")
+    return routines
 
 
 def load_jobs():
@@ -332,6 +343,22 @@ def prompt_for(rid, kind, message, reporting, **urls):
             + REPORTING.format(rid=rid, reporting=reporting))
 
 
+def deliver(rid, project, session, prompt):
+    """Send a prompt to a session. Return True, False or, if it may have arrived, None, and what went wrong."""
+    try:
+        r = subprocess.run([CONFIG["claudeCommand"], "-p", prompt, "--cloud", session],
+                           stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=CONFIG["sendTimeoutSeconds"])
+        ok, problem = r.returncode == 0 and "Sent to cloud session" in r.stdout, r.stderr[-300:]
+    except subprocess.TimeoutExpired as e:
+        ok, problem = None, type(e).__name__
+    except OSError as e:  # the command did not start, so nothing was sent
+        ok, problem = False, str(e)
+    result = "sent" if ok else ("unconfirmed: " if ok is None else "failed: ") + problem
+    print(f"{rid} {project} {result}", file=sys.stderr, flush=True)
+    return ok, problem
+
+
 def send(args):
     message, rid, project = args.get("message"), args.get("request_id"), args.get("project")
     if problem := problem_with("message", message):
@@ -369,17 +396,9 @@ def send(args):
         prompt = prompt_for(rid, kind, message, THREAD_REPORTING, thread_url=url)
     else:
         prompt = prompt_for(rid, kind, message, PROJECT_REPORTING, project_url=url)
-    try:
-        r = subprocess.run([CONFIG["claudeCommand"], "-p", prompt, "--cloud", session],
-                           stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
-                           timeout=CONFIG["sendTimeoutSeconds"])
-        ok, problem = r.returncode == 0 and "Sent to cloud session" in r.stdout, r.stderr[-300:]
-    except subprocess.TimeoutExpired as e:
-        print(f"{rid} unconfirmed: {type(e).__name__}", file=sys.stderr, flush=True)
-        return f"{rid}: delivery unconfirmed ({type(e).__name__}); do not resend", True
-    except OSError as e:  # the command did not start, so nothing was sent
-        ok, problem = False, str(e)
-    print(f"{rid} {project} {'sent' if ok else 'failed: ' + problem}", file=sys.stderr, flush=True)
+    ok, problem = deliver(rid, project, session, prompt)
+    if ok is None:
+        return f"{rid}: delivery unconfirmed ({problem}); do not resend", True
     if ok:
         return (f"Queued for Claude. project={project} request_id={rid} "
                 f"{'thread_url' if is_thread else 'project_url'}={url}"), False
@@ -389,73 +408,181 @@ def send(args):
 
 
 class Refused(Exception):
-    pass
+    """Nothing was changed or started."""
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):  # a redirect would carry the token to another address
-        return None
+class Unclear(Exception):
+    """The request was made, but its result is not known."""
 
 
-def fire(task, token, text):
-    """Start a thread. Return its session ID, or "" if unknown, and what went wrong. Raise Refused if none started."""
-    request = urllib.request.Request(task["fireUrl"], json.dumps({"text": text}).encode(), {
-        "Authorization": f"Bearer {token}", "Content-Type": "application/json",
-        "anthropic-version": "2023-06-01", "anthropic-beta": "experimental-cc-routine-2026-04-01"})
+def ask_routines(**request):
+    """Make one request to Claude's routines and return the answer. Only Claude Code's own tool can reach them."""
+    prompt = ("Call the RemoteTrigger tool exactly once, with exactly this input. Then stop.\n" + json.dumps(request))
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=CONFIG["sendTimeoutSeconds"]) as response:
-            found = json.loads(response.read(65536)).get("claude_code_session_id")
-    except urllib.error.HTTPError as e:
-        if e.code < 500:
-            raise Refused(f"HTTP {e.code}")
-        return "", f"HTTP {e.code}"
-    except urllib.error.URLError as e:
-        if isinstance(e.reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)):
-            raise Refused(type(e.reason).__name__)
-        return "", type(e.reason).__name__
-    except Exception as e:  # the request was sent, so a thread may exist
-        return "", type(e).__name__
+        process = subprocess.Popen(
+            [CONFIG["claudeCommand"], "-p", prompt, "--model", "haiku", "--tools", "RemoteTrigger",
+             "--allowedTools", "RemoteTrigger", "--strict-mcp-config", "--no-session-persistence",
+             "--output-format", "stream-json", "--verbose"],
+            cwd=DIR, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise Refused(str(e))
+    timer = Timer(CONFIG["startTimeoutSeconds"], process.kill)
+    timer.start()
+    called, said = False, ""
+    try:
+        for line in process.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            content = (event.get("message") or {}).get("content")
+            kinds = [part.get("type") for part in content if isinstance(part, dict)] if isinstance(content, list) else []
+            if event.get("type") == "assistant" and "tool_use" in kinds:
+                called = True
+            elif event.get("type") == "user" and "tool_result" in kinds:
+                denied = any(meta.get("non_execution_kind") for meta in event.get("tool_result_meta") or [])
+                return routine_answer(event.get("tool_use_result"), denied)  # stopping here rules out a second call
+            elif event.get("type") == "result":
+                said = str(event.get("result", ""))
+    finally:
+        timer.cancel()
+        process.kill()
+        process.stdout.close()
+        process.wait()
+    if called:
+        raise Unclear("no answer from Claude")
+    raise Refused(said[-300:] or "the claude command gave no answer")
+
+
+def routine_answer(found, denied):
+    """Return the object that the API answered with."""
+    if not isinstance(found, dict):
+        raise (Refused if denied else Unclear)(str(found)[-300:])
+    status = found.get("status")
+    try:
+        answer = json.loads(found.get("json"))
+    except (TypeError, ValueError):
+        answer = None
+    if type(status) is int and 400 <= status < 500:
+        error = answer.get("error") if isinstance(answer, dict) else None
+        raise Refused(f"HTTP {status} {error.get('message', '') if isinstance(error, dict) else ''}".strip())
+    if type(status) is not int or not 200 <= status < 300 or not isinstance(answer, dict):
+        raise Unclear(f"HTTP {status}")
+    return answer
+
+
+def new_routine(repo):
+    return {"name": f"grok-bot: {repo}", "enabled": True, "job_config": {"ccr": {
+        "environment_id": CONFIG["environmentId"],
+        "events": [{"data": {"type": "user", "uuid": str(uuid.uuid4()), "session_id": "", "parent_tool_use_id": None,
+                             "message": {"role": "user", "content": ROUTINE_PROMPT}}}],
+        "session_context": {
+            "allowed_tools": ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch"],
+            "sources": [{"git_repository": {"url": f"https://github.com/{repo}"}}]}}}}
+
+
+def fits(routine, repo):
+    """Say whether a routine starts threads in this repo, with the settings that the bridge gives it."""
+    wanted = new_routine(repo)
+    try:
+        found, asked = routine["job_config"]["ccr"], wanted["job_config"]["ccr"]
+        return (matches(ROUTINE, routine["id"]) and routine["name"].lower() == wanted["name"].lower()
+                and routine["enabled"] is True and found["environment_id"] == asked["environment_id"]
+                and found["events"][0]["data"]["message"]["content"] == ROUTINE_PROMPT
+                and [s["git_repository"]["url"].lower() for s in found["session_context"]["sources"]]
+                == [f"https://github.com/{repo}".lower()])
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return False
+
+
+def routine_for(repo):
+    """Return the routine for a repo. Find or create it the first time."""
+    with routine_lock:
+        if repo not in ROUTINES:
+            listed = ask_routines(action="list").get("data")
+            routine = next((r for r in listed if fits(r, repo)), None) if isinstance(listed, list) else None
+            if routine is None:
+                routine = ask_routines(action="create", body=new_routine(repo)).get("trigger")
+                if not fits(routine, repo):
+                    raise Refused("Claude did not create the routine as asked")
+                print(f"created a routine for {repo}", file=sys.stderr, flush=True)
+            with lock:
+                ROUTINES[repo] = routine["id"]
+                save(DIR / "routines.json", json.dumps(ROUTINES, indent=1))
+        return ROUTINES[repo]
+
+
+def open_thread(repo):
+    """Start an empty thread in a repo and return its session ID."""
+    known = repo in ROUTINES
+    try:
+        routine = routine_for(repo)
+    except Unclear as e:  # a routine by itself does nothing, so starting over is safe
+        raise Refused(str(e))
+    try:
+        answer = ask_routines(action="run", trigger_id=routine, body={"text": OPENING})
+    except Refused as e:
+        if not known or not str(e).startswith("HTTP 404"):
+            raise
+        with lock:  # it was deleted in Claude
+            if ROUTINES.get(repo) == routine:
+                del ROUTINES[repo]
+        return open_thread(repo)
     # The API returns cse_ IDs, but the claude command takes the same ID as session_.
-    sid = re.sub("^cse_", "session_", found) if isinstance(found, str) else ""
-    return (sid, "") if matches(SID, sid) else ("", "no session ID in the answer")
+    sid = re.sub("^cse_", "session_", str(answer.get("session_id")))
+    if not matches(SID, sid):
+        raise Unclear("no session ID in the answer")
+    return sid
+
+
+def full_name(repo):
+    """Return a repo as owner/name, or None. Accept a GitHub link, and the name alone if it was used before."""
+    if not isinstance(repo, str):
+        return None
+    repo = re.sub(r"^(https://github\.com/|git@github\.com:)", "", repo.strip())
+    repo = re.sub(r"(\.git)?/?$", "", repo)
+    known = [r for r in ROUTINES if repo.lower() in (r.lower(), r.lower().split("/")[1])]
+    return known[0] if len(known) == 1 else repo if matches(REPO, repo) else None
 
 
 def start_thread(args):
-    message, repo = args.get("task"), args.get("repo")
+    message, repo = args.get("task"), full_name(args.get("repo"))
     if problem := problem_with("task", message):
         return problem, True
-    tasks = CONFIG["threadTasks"]
-    if not tasks:
-        return "no repos are set up for new threads; the owner adds them on the bridge's computer", True
-    if repo is None and len(tasks) == 1:
-        [repo] = tasks
-    if not isinstance(repo, str) or repo not in tasks:
-        return "repo must be one of: " + ", ".join(sorted(tasks)), True
-    try:
-        token = (DIR / tasks[repo]["tokenFile"]).read_text(errors="replace").strip()
-    except OSError:
-        token = ""
-    if not matches(SECRET, token):
-        return f"the owner must save the token for {repo} in {tasks[repo]['tokenFile']}", True
+    if repo is None:
+        return "repo must be owner/name on GitHub", True
+    if CONFIG["environmentId"] is None:
+        return "the bridge needs a Claude cloud environment; set it once with setup.py install --environment", True
     with lock:
-        now = time.time()
-        rid = new_job(message, now, project=repo, session="")
+        rid = new_job(message, time.time(), project=repo, session="")
         save_jobs()
-    prompt = prompt_for(rid, "New request", message, THREAD_REPORTING, thread_url=OWN_URL)
     try:
-        sid, problem = fire(tasks[repo], token, prompt)
+        sid = open_thread(repo)
     except Refused as e:
         print(f"{rid} {repo} start failed: {e}", file=sys.stderr, flush=True)
         close(rid)
         return f"{rid}: start failed ({e})", True
-    if not sid:
-        print(f"{rid} {repo} start unconfirmed: {problem}", file=sys.stderr, flush=True)
-        return f"{rid}: start unconfirmed ({problem}); a thread may be running, do not retry", True
+    except Unclear as e:
+        print(f"{rid} {repo} start unconfirmed: {e}", file=sys.stderr, flush=True)
+        return f"{rid}: start unconfirmed ({e}); an empty thread may be open, do not retry", True
+    url = session_url(sid)
     with lock:
         JOBS[rid]["session"] = sid
         save_jobs()
-    print(f"{rid} {repo} started", file=sys.stderr, flush=True)
-    return f"Started a Claude thread. repo={repo} request_id={rid} thread_url={session_url(sid)}", False
+    prompt = prompt_for(rid, "New request", message, THREAD_REPORTING, thread_url=url)
+    for pause in (1, 3, 0):  # a new thread may need a moment
+        ok, problem = deliver(rid, repo, sid, prompt)
+        if ok is not False:
+            break
+        time.sleep(pause)
+    where = f"repo={repo} request_id={rid} thread_url={url}"
+    if ok:
+        return f"Started a Claude thread. {where}", False
+    if ok is None:
+        return f"The thread is open, but it is not certain that the task arrived ({problem}); do not resend. {where}", True
+    return (f"The thread is open, but the task did not arrive ({problem.strip() or 'no confirmation from Claude'}). Send it "
+            f"with message_claude_project and this request_id. {where}"), True
 
 
 def list_jobs():
@@ -581,6 +708,7 @@ if __name__ == "__main__":
     PROJECTS.update(load_connections("projects.json"))
     THREADS.update(load_connections("threads.json"))
     JOBS.update(load_jobs())
+    ROUTINES.update(load_routines())
     try:
         server = ThreadingHTTPServer(("127.0.0.1", CONFIG["port"]), Handler)
     except OSError as e:
